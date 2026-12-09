@@ -24,7 +24,10 @@ CMD ["pytest", "-p", "no:cacheprovider"]
 
 # runtime: what Railway builds (last stage)
 FROM base AS runtime
-COPY requirements-vision.txt prepare_vision_models.py ./
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssl redis-server \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements-vision.txt prepare_vision_models.py container-start.sh ./
 RUN pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu \
     && pip install -r requirements-vision.txt \
     && pip uninstall -y opencv-contrib-python \
@@ -39,4 +42,4 @@ USER proctorai
 
 # Railway injects PORT. X-Forwarded-For is parsed by the app itself
 # (TRUSTED_PROXY_HOPS), so uvicorn's own proxy-header handling stays off.
-CMD ["sh", "-c", "exec uvicorn app.main:asgi_app --host 0.0.0.0 --port ${PORT:-8000} --no-server-header --no-proxy-headers"]
+CMD ["sh", "/app/container-start.sh"]
