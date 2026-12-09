@@ -39,18 +39,50 @@ async def test_schedule_validation_and_conflict_flags(client: AsyncClient, admin
     assert first.json()["course_code"] == "CS-301" and first.json()["classroom_name"] == "Hall-A"
     assert first.json()["has_conflict"] is False and first.json()["invigilator_id"] is None
 
-    clash = (await client.post("/api/exam-schedule", headers=controller, json=_exam(course_code="SE-210", start_time="11:00", end_time="13:00"))).json()
-    assert clash["has_conflict"] is True and "CS-301" in clash["conflict_details"]
+    refused = await client.post("/api/exam-schedule", headers=controller,
+                                json=_exam(course_code="SE-210", start_time="11:00", end_time="13:00"))
+    assert refused.status_code == 409 and "Hall-A is already booked for CS-301 from 09:00 to 12:00" in refused.json()["detail"]
+    back_to_back = await client.post("/api/exam-schedule", headers=controller,
+                                     json=_exam(course_code="SE-211", start_time="12:00", end_time="13:00"))
+    assert back_to_back.status_code == 201  # touching end/start times do not overlap
     elsewhere = (await client.post("/api/exam-schedule", headers=controller, json=_exam(course_code="EE-110", classroom_id=LH_4))).json()
     assert elsewhere["has_conflict"] is False
 
+    # Moving an exam into an occupied room/time is refused too.
+    moved = await client.patch(f"/api/exam-schedule/{elsewhere['id']}", headers=controller, json={"classroom_id": HALL_A})
+    assert moved.status_code == 409 and "already booked" in moved.json()["detail"]
+
+    # Clashes created before this rule still show as flagged on the schedule.
+    await admin_conn.execute(
+        "INSERT INTO exam_sessions (course_code, course_name, department, classroom_id, room, scheduled_date, start_time, end_time, status)"
+        " VALUES ('SE-210','Legacy','CS',$1::uuid,'Hall-A',$2,'11:00','13:00','scheduled')", HALL_A, institution_today())
     listed = {e["course_code"]: e for e in (await client.get("/api/exam-schedule", headers=controller)).json()}
-    assert listed["CS-301"]["has_conflict"] is True  # both sides of a clash are flagged
+    assert listed["CS-301"]["has_conflict"] is True and listed["SE-210"]["has_conflict"] is True
     assert await admin_conn.fetchval("SELECT count(*) FROM audit_log WHERE action = 'exam_scheduled'") == 3
 
-    cancelled = await client.delete(f"/api/exam-schedule/{clash['id']}", headers=controller)
+    cancelled = await client.delete(f"/api/exam-schedule/{listed['SE-210']['id']}", headers=controller)
     assert cancelled.status_code == 204
     assert "SE-210" not in {e["course_code"] for e in (await client.get("/api/exam-schedule", headers=controller)).json()}
+
+
+async def test_start_time_cannot_be_in_the_past(client: AsyncClient, admin_conn: asyncpg.Connection, monkeypatch) -> None:
+    from datetime import datetime, time as dtime
+    from app.routers import schedule
+    from app.services.clock import institution_zone
+    noon = datetime.combine(institution_today(), dtime(12, 0), tzinfo=institution_zone())
+    monkeypatch.setattr(schedule, "institution_now", lambda: noon)
+    controller = auth(await login(client, CONTROLLER_EMAIL))
+    past = await client.post("/api/exam-schedule", headers=controller, json=_exam(start_time="11:30", end_time="13:00"))
+    assert past.status_code == 422 and "already passed" in past.json()["detail"]
+    exact = await client.post("/api/exam-schedule", headers=controller, json=_exam(start_time="12:00", end_time="13:00"))
+    assert exact.status_code == 422
+    later = await client.post("/api/exam-schedule", headers=controller, json=_exam(start_time="12:30", end_time="14:00"))
+    assert later.status_code == 201, later.text
+    # Editing the time back into the past is refused; editing only the name is not blocked.
+    moved = await client.patch(f"/api/exam-schedule/{later.json()['id']}", headers=controller, json={"start_time": "10:00"})
+    assert moved.status_code == 422 and "already passed" in moved.json()["detail"]
+    renamed = await client.patch(f"/api/exam-schedule/{later.json()['id']}", headers=controller, json={"course_name": "Databases II"})
+    assert renamed.status_code == 200
 
 
 async def test_invigilator_assignment(client: AsyncClient, admin_conn: asyncpg.Connection) -> None:

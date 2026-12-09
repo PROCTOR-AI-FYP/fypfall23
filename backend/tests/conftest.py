@@ -124,3 +124,14 @@ async def low_priv_conn() -> AsyncIterator[asyncpg.Connection]:
         yield conn
     finally:
         await conn.close()
+
+
+@pytest.fixture(autouse=True)
+def _schedule_clock_at_start_of_day(monkeypatch):
+    """Tests book exams 'today' at fixed hours; pin scheduling's 'now' to 00:00:01 local
+    so those slots are still in the future whatever time the suite runs."""
+    from datetime import datetime, time as dtime
+    from app.routers import schedule
+    from app.services.clock import institution_today, institution_zone
+    start_of_day = datetime.combine(institution_today(), dtime(0, 0, 1), tzinfo=institution_zone())
+    monkeypatch.setattr(schedule, "institution_now", lambda: start_of_day)

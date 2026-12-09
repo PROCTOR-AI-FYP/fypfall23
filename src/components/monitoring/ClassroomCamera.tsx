@@ -97,18 +97,18 @@ export function ClassroomCamera({sessionId, active, onSample}: {
   }, [onSample,release]);
 
   useEffect(() => {
-    const hidden = () => { if (document.hidden && run.current) stop('Camera paused while this tab was hidden.'); };
+    // Keep monitoring when the teacher switches tabs; only leaving the page stops the camera.
     const leave = () => { if (run.current) stop(); };
-    document.addEventListener('visibilitychange', hidden);
     window.addEventListener('pagehide', leave);
     return () => {
-      document.removeEventListener('visibilitychange', hidden);
       window.removeEventListener('pagehide', leave);
       release();
     };
   }, [release,stop]);
   useEffect(() => { if (!active && run.current) stop('Exam ended.'); }, [active,stop]);
 
+  const reconnects = useRef(0);
+  const startRef = useRef<() => Promise<void>>(async () => {});
   const start = async () => {
     if (run.current || !active) return;
     const current: Run = {cancel:new AbortController()};
@@ -154,11 +154,21 @@ export function ClassroomCamera({sessionId, active, onSample}: {
           if (run.current!==current) return;
           if (imageUrl.current) URL.revokeObjectURL(imageUrl.current);
           imageUrl.current = URL.createObjectURL(jpeg);
+          reconnects.current = 0;
           setImage(imageUrl.current);setSample(result);onSample(result);
           setStatus('Checked in '+result.ai_seconds.toFixed(1)+' s');
         } catch (error) {
           if (run.current!==current) return;
           const failure = error as {status?:number;message?:string};
+          if ((failure.status===404 || failure.status===410) && reconnects.current < 5) {
+            // The server dropped this camera connection (idle timeout, restart or a lost poll).
+            // Reopen it with the same camera stream instead of ending monitoring.
+            reconnects.current += 1;
+            release();
+            setStatus('Camera connection expired. Reconnecting…');
+            window.setTimeout(()=>void startRef.current(), 1000);
+            return;
+          }
           if ([401,403,404,409,410].includes(failure.status??0)) {
             stop(failure.message || 'Camera session expired.');
             return;
@@ -179,6 +189,7 @@ export function ClassroomCamera({sessionId, active, onSample}: {
     }
   };
 
+  useEffect(() => { startRef.current = start; });
   return <section aria-label="Whole classroom camera"
     className="rounded-lg border border-(--color-border-default) bg-(--color-bg-surface) overflow-hidden">
     <div className="flex flex-wrap gap-3 items-center p-4">

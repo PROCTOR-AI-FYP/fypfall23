@@ -1,12 +1,13 @@
 """Exam scheduling and invigilator assignment (Exam Controller; Admin too).
 
-A scheduled exam is an exam_sessions row with status 'scheduled'. Room
-clashes are allowed but flagged (has_conflict), as the schedule screen shows
-them; double-booking an invigilator is refused outright.
+A scheduled exam is an exam_sessions row with status 'scheduled'. Exams
+cannot start in the past, a classroom cannot hold two overlapping exams, and
+an invigilator cannot be double-booked. Older rows that already clash are
+still flagged (has_conflict) on the schedule screen.
 """
 from __future__ import annotations
 
-from datetime import date, time
+from datetime import date, datetime, time
 from uuid import UUID
 
 import asyncpg
@@ -28,7 +29,7 @@ from app.schemas import (
     ExamScheduleUpdate,
     InvigilatorAssignmentOut,
 )
-from app.services.clock import hhmm, institution_today
+from app.services.clock import hhmm, institution_now, institution_today, institution_zone
 from app.services.notifications import notify_users
 
 router = APIRouter(tags=["schedule"])
@@ -89,7 +90,50 @@ def _validate_slot(exam_date: date, start: time, end: time) -> None:
     if end <= start:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="The exam must end after it starts.")
     if exam_date < institution_today():
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="An exam cannot be scheduled in the past.")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="An exam cannot be scheduled on a past date.")
+    if datetime.combine(exam_date, start, tzinfo=institution_zone()) <= institution_now():
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=f"The start time {hhmm(start)} has already passed today. Choose a later time.")
+
+
+async def _ensure_room_free(conn: asyncpg.Connection, classroom_id: UUID, room: str, exam_date: date,
+                            start: time, end: time, exclude_id: UUID | None = None) -> None:
+    """Refuse a second overlapping exam in the same classroom (serialised per classroom)."""
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", str(classroom_id))
+    clash = await conn.fetchrow(
+        """
+        SELECT course_code, start_time, end_time FROM exam_sessions
+        WHERE ($1::uuid IS NULL OR id <> $1) AND status IN ('scheduled', 'in_progress')
+          AND scheduled_date = $3 AND start_time < $5 AND $4 < end_time
+          AND (classroom_id = $2 OR lower(room) = lower($6))
+        ORDER BY start_time LIMIT 1
+        """,
+        exclude_id, classroom_id, exam_date, start, end, room,
+    )
+    if clash is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"{room} is already booked for {clash['course_code']} from "
+                   f"{hhmm(clash['start_time'])} to {hhmm(clash['end_time'])} on that day.",
+        )
+
+
+async def _ensure_invigilator_free(conn: asyncpg.Connection, exam_id: UUID, invigilator_id, exam_date: date,
+                                   start: time, end: time) -> None:
+    if invigilator_id is None:
+        return
+    clash = await conn.fetchrow(
+        """
+        SELECT s.course_code, u.full_name FROM exam_sessions s JOIN users u ON u.id = s.invigilator_id
+        WHERE s.id <> $1 AND s.invigilator_id = $2 AND s.status IN ('scheduled', 'in_progress')
+          AND s.scheduled_date = $3 AND s.start_time < $5 AND $4 < s.end_time
+        LIMIT 1
+        """,
+        exam_id, invigilator_id, exam_date, start, end,
+    )
+    if clash is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail=f"{clash['full_name']} is already invigilating {clash['course_code']} at that time.")
 
 
 async def _classroom_name(conn: asyncpg.Connection, classroom_id: UUID) -> str:
@@ -124,6 +168,7 @@ async def schedule_exam(
     _validate_slot(body.date, body.start_time, body.end_time)
     async with conn.transaction():
         room = await _classroom_name(conn, body.classroom_id)
+        await _ensure_room_free(conn, body.classroom_id, room, body.date, body.start_time, body.end_time)
         exam_id = await conn.fetchval(
             """
             INSERT INTO exam_sessions (course_code, course_name, department, classroom_id, room,
@@ -172,9 +217,17 @@ async def update_exam(
         new_end = changes.get("end_time", exam["end_time"])
         if new_date is None or new_start is None or new_end is None:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="An exam needs a date, start and end time.")
-        _validate_slot(new_date, new_start, new_end)
+        if {"date", "start_time", "end_time"} & changes.keys():
+            _validate_slot(new_date, new_start, new_end)
+        elif new_end <= new_start:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="The exam must end after it starts.")
         classroom_id = changes.get("classroom_id", exam["classroom_id"])
         room = await _classroom_name(conn, classroom_id) if "classroom_id" in changes else exam["room"]
+        if classroom_id is None:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Choose a classroom for this exam.")
+        if {"date", "start_time", "end_time", "classroom_id"} & changes.keys():
+            await _ensure_room_free(conn, classroom_id, room, new_date, new_start, new_end, exclude_id=exam_id)
+            await _ensure_invigilator_free(conn, exam_id, exam["invigilator_id"], new_date, new_start, new_end)
         await conn.execute(
             """
             UPDATE exam_sessions SET course_code = $2, course_name = $3, department = $4, classroom_id = $5, room = $6,

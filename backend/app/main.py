@@ -130,6 +130,14 @@ app.include_router(device_camera.router)
 
 
 @app.middleware('http')
+async def renew_session(request, call_next):
+    response = await call_next(request)
+    from app.security import renew_session_cookie
+    renew_session_cookie(request, response)
+    return response
+
+
+@app.middleware('http')
 async def publish_committed_changes(request,call_next):
     response = await call_next(request)
     if (request.method in {'POST','PUT','PATCH','DELETE'} and response.status_code < 400

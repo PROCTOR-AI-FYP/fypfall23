@@ -92,3 +92,34 @@ def set_session_cookie(response: Response, token: str) -> None:
 
 def clear_session_cookie(response: Response) -> None:
     response.delete_cookie(settings.session_cookie_name, **_cookie_attributes())
+
+
+# Requests that must not have their cookie rewritten (they set or clear it themselves).
+_NO_RENEW_PATHS = ("/api/auth/session", "/api/auth/logout")
+
+
+def renew_session_cookie(request, response) -> bool:
+    """Sliding session: re-issue a still-valid cookie once less than half its lifetime remains.
+
+    Long exams keep the teacher signed in while the page is in use; an idle browser
+    still expires after jwt_expire_minutes. Role and status are re-read from the
+    database on every request, so renewal never extends a disabled account.
+    """
+    path = request.url.path
+    if not path.startswith("/api/") or path in _NO_RENEW_PATHS or response.status_code >= 400:
+        return False
+    if any(key.lower() == b"set-cookie" for key, _ in response.raw_headers):
+        return False
+    token = request.cookies.get(settings.session_cookie_name)
+    if not token:
+        return False
+    try:
+        payload = decode_access_token(token)
+        role = Role(payload.get(JWT_ROLE_CLAIM))
+    except (jwt.PyJWTError, ValueError):
+        return False
+    remaining = payload[JWT_EXPIRY_CLAIM] - datetime.now(timezone.utc).timestamp()
+    if remaining > settings.jwt_expire_minutes * 30:   # more than half left
+        return False
+    set_session_cookie(response, create_access_token(user_id=str(payload[JWT_SUBJECT_CLAIM]), role=role))
+    return True
