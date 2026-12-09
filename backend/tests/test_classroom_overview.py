@@ -93,3 +93,94 @@ async def test_classroom_runs_without_roster_and_cannot_create_student_case(
     await admin_conn.execute("UPDATE exam_sessions SET status='completed' WHERE id=$1::uuid",active_session)
     assert (await client.get(poll,headers=teacher)).status_code == 409
     assert (await client.get(poll,headers=teacher)).status_code == 404
+
+
+def test_fallback_phone_is_a_phone_and_assist_relabels_calculators_and_adds_books():
+    phone, lookalike = Box('phone', .57, (10,10,50,90)), Box('phone', .70, (200,10,240,90))
+    base = SimpleNamespace(detect=lambda frame:([],[],[phone, lookalike]), head_observations=lambda frame,heads:[])
+    assist = SimpleNamespace(detect=lambda frame, **kw:[
+        Box('calculator', .66, (202,12,242,88)), Box('book', .75, (100,100,180,160)), Box('phone', .9, (400,10,440,90))])
+    result = ClassroomOverview(None, base, assist).scan(np.zeros((320,640,3), np.uint8))
+    assert result['model_version'] == 'public-baseline-assist'
+    found = sorted((o['label'], o['confidence'], o['tentative']) for o in result['objects'])
+    # the assist model never adds phones: the existing model owns phone decisions
+    assert found == [('book', .75, False), ('calculator', .66, False), ('phone', .57, False)]
+    assert ClassroomOverview(None, base).scan(np.zeros((320,640,3), np.uint8))['objects'][1]['label'] == 'phone'
+
+
+SEATS = [{'seat_number':14,'box':[0,0,.48,1]}, {'seat_number':25,'box':[.52,0,1,1]}]
+
+
+async def classroom_check(client, run, headers, index):
+    url = f'/api/device-camera/{run}'
+    enqueue = await client.post(url+f'/object-jobs?mode=classroom&frame_index={index}',
+                                headers={**headers,'Content-Type':'image/jpeg'},content=jpeg())
+    assert enqueue.status_code == 202, enqueue.text
+    for _ in range(100):
+        reply = await client.get(url+'/object-jobs/'+enqueue.json()['job_id'],headers=headers)
+        assert reply.status_code == 200, reply.text
+        if reply.json()['state'] == 'complete':
+            return reply.json()['result']
+        await asyncio.sleep(.02)
+    raise AssertionError('classroom check did not finish')
+
+
+async def test_whole_classroom_alerts_only_for_mapped_seats(client, admin_conn, active_session, device, monkeypatch):
+    from app.services import storage
+    from app.services.device_camera import DeviceCameraService, time
+    from tests.test_room_camera import add_second_student
+    saved = {}
+    class Storage:
+        async def upload(self,path,data,kind): saved[path] = data
+        async def delete(self,paths):
+            for path in paths: saved.pop(path,None)
+    monkeypatch.setattr(storage,'get_storage',lambda:Storage())
+    await add_second_student(admin_conn,active_session)
+    # jpeg() is 640x360: seat 14 is the left half, seat 25 the right half
+    objects = [Box('phone',.9,(30,40,80,120)),        # seat 14
+               Box('book',.8,(400,40,480,120)),        # seat 25
+               Box('phone',.9,(300,40,340,120))]       # the aisle between seats
+    base = SimpleNamespace(detect=lambda frame:([],[],list(objects)), head_observations=lambda frame,heads:[])
+    async def prepare():
+        return ClassroomOverview(None,base)
+    monkeypatch.setattr(device,'prepare_overview',prepare)
+    monkeypatch.setattr(device,'_infer',DeviceCameraService._infer.__get__(device))
+    teacher = auth(await login(client,TEACHER_EMAIL))
+    run = (await client.post(f'/api/sessions/{active_session}/device-camera/classroom/start',headers=teacher)).json()['run_id']
+
+    # the stream works before any seat is mapped, without alerts
+    first = await classroom_check(client, run, teacher, 0)
+    assert len(first['objects']) == 3 and first['alerts'] == [] and first['mapped_seats'] == 0
+
+    seats = f'/api/device-camera/{run}/classroom/seats'
+    student = auth(await login(client,STUDENT_A_EMAIL))
+    assert (await client.put(seats,headers=student,json={'regions':SEATS})).status_code == 403
+    unknown = await client.put(seats,headers=teacher,json={'regions':[{'seat_number':99,'box':[0,0,.4,1]}]})
+    assert unknown.status_code == 409 and '99' in unknown.json()['detail']
+    mapped = await client.put(seats,headers=teacher,json={'regions':SEATS})
+    assert mapped.status_code == 200 and mapped.json() == {'mapped_seats':2,'assigned_seats':2}
+
+    # two earlier recognitions per seat, then one live frame completes the evidence
+    targets = device.runs[run].classroom_seats.seats
+    now = time.monotonic()
+    targets[14].histories[('PHONE_DETECTED','classroom:14:phone')] = [(now-4,.96),(now-2,.96)]
+    targets[25].histories[('UNAUTHORISED_OBJECT','classroom:25:book')] = [(now-4,.88),(now-2,.88)]
+    result = await classroom_check(client, run, teacher, 1)
+    assert result['alert_error'] is None, result
+    assert sorted(a['seat_number'] for a in result['alerts']) == [14,25]
+    assert len(result['detections']) == 2
+    assert [o['seat_number'] for o in result['objects']] == [14,25,None]
+    rows = await admin_conn.fetch('''SELECT seat_number,behaviour_types,snapshot_path FROM detection_events
+        WHERE session_id=$1::uuid ORDER BY seat_number''',active_session)
+    assert [(r['seat_number'],list(r['behaviour_types'])) for r in rows] == [(14,['PHONE_DETECTED']),(25,['UNAUTHORISED_OBJECT'])]
+    import cv2
+    for row in rows:
+        image = cv2.imdecode(np.frombuffer(saved[row['snapshot_path']],np.uint8),cv2.IMREAD_COLOR)
+        assert image.shape[1] < 340  # evidence holds only that student's seat region
+
+    # a roster change pauses alerts but keeps the stream running
+    await admin_conn.execute('DELETE FROM seat_assignments WHERE session_id=$1::uuid AND seat_number=25',active_session)
+    paused = await classroom_check(client, run, teacher, 2)
+    assert paused['mapped_seats'] == 0 and paused['alerts'] == [] and 'Map the seats again' in paused['alert_error']
+    assert len(paused['objects']) == 3
+    assert await admin_conn.fetchval('SELECT count(*) FROM detection_events WHERE session_id=$1::uuid',active_session) == 2

@@ -158,11 +158,71 @@ class Detector:
         ))[:self.limit]
 
 
-def cpu_session(path):
+RELABEL_IOU = .45
+RELABEL_FLOOR = .50
+
+
+def _iou(a, b):
+    shared = max(0., min(a[2], b[2]) - max(a[0], b[0])) * max(0., min(a[3], b[3]) - max(a[1], b[1]))
+    union = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - shared
+    return shared / union if union > 0 else 0.
+
+
+def merge_assist(main, helper):
+    """Combine the main model's boxes with the assist model's calculator/book boxes.
+
+    The main model keeps ownership of phone decisions. A main phone box that the
+    assist model confidently sees as a calculator is reported as a calculator, and
+    assist calculator/book boxes the main model missed are added.
+    """
+    helper = [box for box in helper if box.label in {"calculator", "book"}]
+    merged = []
+    for box in main:
+        if box.label == "phone":
+            calc = max((h for h in helper if h.label == "calculator" and h.confidence >= RELABEL_FLOOR
+                        and _iou(box.xyxy, h.xyxy) >= RELABEL_IOU),
+                       key=lambda h: h.confidence, default=None)
+            if calc is not None:
+                box = Box("calculator", calc.confidence, box.xyxy)
+        merged.append(box)
+    for box in helper:
+        if all(other.label != box.label or _iou(other.xyxy, box.xyxy) < .5 for other in merged):
+            merged.append(box)
+    return merged
+
+
+class AssistedObjects:
+    """Main object detector plus an assist model used only for calculator and book."""
+
+    def __init__(self, main, assist):
+        self.main, self.assist = main, assist
+        self.labels, self.thresholds, self.calibrated = main.labels, main.thresholds, main.calibrated
+        self.size, self.iou, self.limit, self.session = main.size, main.iou, main.limit, main.session
+
+    def detect(self, image, *, book_preview=False):
+        merged = merge_assist(self.main.detect(image, book_preview=book_preview),
+                              self.assist.detect(image, book_preview=book_preview))
+        return sorted(merged, key=lambda item: (
+            item.confidence < self.thresholds[item.label], -item.confidence
+        ))[:self.limit]
+
+
+def load_assist(root, session_factory):
+    """Optional assist_objects.onnx/.json beside the bundle (calculator + book helper)."""
+    graph, record = Path(root) / "assist_objects.onnx", Path(root) / "assist_objects.json"
+    if not graph.is_file():
+        return None
+    metadata = json.loads(record.read_text(encoding="utf-8"))
+    if _digest(graph) != metadata.get("sha256"):
+        raise ValueError("Assist object model checksum mismatch")
+    return Detector(graph, metadata, "objects", session_factory)
+
+
+def cpu_session(path, threads=2):
     import onnxruntime as ort
 
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
+    options.intra_op_num_threads = threads
     options.inter_op_num_threads = 1
     # Three different static graphs run serially in one backend. Releasing
     # temporary buffers between calls keeps their arenas from accumulating.
@@ -202,6 +262,10 @@ class ClassroomModels:
                         and evaluation.get("holdouts", {}).get("test_classroom")):
                     raise ValueError("Live classroom scoring requires phone and book thresholds and classroom holdout results. Use preview.")
             self.detectors[task] = detector
+        assist = load_assist(root, session_factory)
+        if assist is not None:
+            self.detectors["objects"] = AssistedObjects(self.detectors["objects"], assist)
+            self.version += "-assist"
         if preview_person is not None and not live:
             # Locally exported YOLO11s COCO graph. Slot zero in the native
             # 80-class head is person. Preserve the bundle detector for live.

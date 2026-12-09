@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/Button';
-import { request } from '@/lib/api';
+import { request, getSessionSeatMap, publishCommittedDetections, type ApiDetection, type SessionSeatMap } from '@/lib/api';
 import { runObjectCheck } from '@/lib/vision/object-check';
 
 export type Observation = {
@@ -18,7 +18,12 @@ export type RoomSample = {
   model_version: string;
   ai_seconds: number;
   frame_index: number;
+  alerts?: unknown[];
+  detections?: ApiDetection[];
+  alert_error?: string | null;
+  mapped_seats?: number;
 };
+type Region = {seat_number: number; box: number[]};
 type Run = {id?: string; stream?: MediaStream; cancel: AbortController};
 
 function describe(box: Observation) {
@@ -77,6 +82,28 @@ export function ClassroomCamera({sessionId, active, onSample}: {
   const imageUrl = useRef<string | null>(null);
   const [devices,setDevices] = useState<MediaDeviceInfo[]>([]);
   const [device,setDevice] = useState('');
+  // Seat regions only decide which student an alert belongs to; the stream stays whole-room.
+  const seatKey = 'proctorai-classroom-seats:'+sessionId;
+  const [seatMap,setSeatMap] = useState<SessionSeatMap|null>(null);
+  const [regions,setRegions] = useState<Region[]>(()=>{try{return JSON.parse(sessionStorage.getItem(seatKey)||'[]');}catch{return [];}});
+  const regionsRef = useRef(regions);
+  const [mapping,setMapping] = useState(false);
+  const [selected,setSelected] = useState('');
+  const [drag,setDrag] = useState<number[]|null>(null);
+  const dragStart = useRef<number[]|null>(null);
+  const [saved,setSaved] = useState(0);
+  const [seatStatus,setSeatStatus] = useState('');
+  useEffect(()=>{getSessionSeatMap(sessionId).then(setSeatMap).catch(()=>setSeatMap(null));},[sessionId]);
+  const assigned = (seatMap?.assignments||[]).filter(s=>s.active&&s.student_id);
+  const sendSeats = useCallback(async (runId:string, next:Region[]) => {
+    if (!next.length) { setSeatStatus('Map student seats on the frame below to turn on alerts.'); return; }
+    try {
+      const result = await request<{mapped_seats:number;assigned_seats:number}>('PUT','/api/device-camera/'+runId+'/classroom/seats',{body:{regions:next}});
+      setSeatStatus('Alerts on for '+result.mapped_seats+' of '+result.assigned_seats+' assigned seats.');
+    } catch (error) {
+      setSeatStatus((error as Error).message || 'Seat regions were not saved.');
+    }
+  }, []);
 
   const release = useCallback(() => {
     const current = run.current;
@@ -142,6 +169,7 @@ export function ClassroomCamera({sessionId, active, onSample}: {
       }
       setPhase('running');
       setStatus('Waiting for the first analyzed frame…');
+      void sendSeats(started.run_id, regionsRef.current);
       let frameIndex = 0;
       let retryAfter: number | undefined;
       current.cancel.signal.addEventListener('abort',()=>window.clearTimeout(retryAfter),{once:true});
@@ -156,7 +184,9 @@ export function ClassroomCamera({sessionId, active, onSample}: {
           imageUrl.current = URL.createObjectURL(jpeg);
           reconnects.current = 0;
           setImage(imageUrl.current);setSample(result);onSample(result);
-          setStatus('Checked in '+result.ai_seconds.toFixed(1)+' s');
+          publishCommittedDetections(result.detections||[]);
+          if (result.alerts?.length) setSaved(n=>n+result.alerts!.length);
+          setStatus(result.alert_error || 'Checked in '+result.ai_seconds.toFixed(1)+' s');
         } catch (error) {
           if (run.current!==current) return;
           const failure = error as {status?:number;message?:string};
@@ -190,6 +220,30 @@ export function ClassroomCamera({sessionId, active, onSample}: {
   };
 
   useEffect(() => { startRef.current = start; });
+  const point = (event: React.PointerEvent<SVGSVGElement>) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return [Math.max(0,Math.min(1,(event.clientX-bounds.left)/bounds.width)),Math.max(0,Math.min(1,(event.clientY-bounds.top)/bounds.height))];
+  };
+  const finish = (event: React.PointerEvent<SVGSVGElement>) => {
+    const begin = dragStart.current; dragStart.current = null; setDrag(null);
+    if (!begin || !selected) return;
+    const end = point(event);
+    const box = [Math.min(begin[0],end[0]),Math.min(begin[1],end[1]),Math.max(begin[0],end[0]),Math.max(begin[1],end[1])];
+    if (box[2]-box[0] < .025 || box[3]-box[1] < .025) { setSeatStatus('Draw a larger region around the student and desk.'); return; }
+    const number = Number(selected), others = regions.filter(r=>r.seat_number!==number);
+    if (others.some(r=>Math.min(box[2],r.box[2])>Math.max(box[0],r.box[0])&&Math.min(box[3],r.box[3])>Math.max(box[1],r.box[1]))) {
+      setSeatStatus('Seat regions overlap. Leave a gap so an alert cannot match two students.'); return;
+    }
+    setRegions([...others,{seat_number:number,box}]); setSeatStatus('');
+    const next = assigned.find(s=>s.seat_number!==number && !others.some(r=>r.seat_number===s.seat_number));
+    if (next) setSelected(String(next.seat_number));
+  };
+  const saveSeats = async () => {
+    regionsRef.current = regions;
+    try { sessionStorage.setItem(seatKey, JSON.stringify(regions)); } catch { /* still applied to this run */ }
+    setMapping(false);
+    if (run.current?.id) await sendSeats(run.current.id, regions);
+  };
   return <section aria-label="Whole classroom camera"
     className="rounded-lg border border-(--color-border-default) bg-(--color-bg-surface) overflow-hidden">
     <div className="flex flex-wrap gap-3 items-center p-4">
@@ -206,17 +260,42 @@ export function ClassroomCamera({sessionId, active, onSample}: {
       aria-label="Live classroom video" ref={video} autoPlay playsInline muted />
     {phase==='off'&&<p className="p-4 text-body-sm">{active?'Start the camera to monitor the room.':'This exam is not in progress.'}</p>}
     <p role="status" className="px-4 pb-3 pt-3 text-body-sm">{status}</p>
+    {phase==='running'&&<div className="px-4 pb-3 flex flex-wrap items-center gap-2 text-body-sm">
+      <span>{seatStatus}</span>
+      {!!saved&&<span className="text-(--color-success)">{saved} live {saved===1?'alert':'alerts'} saved for review.</span>}
+      {!mapping?<Button variant="secondary" size="sm" className="ml-auto" disabled={!assigned.length}
+        onClick={()=>{setMapping(true);setSelected(String(assigned.find(s=>!regions.some(r=>r.seat_number===s.seat_number))?.seat_number??assigned[0]?.seat_number??''));}}>
+        {regions.length?'Edit seat regions':'Map seats for alerts'}</Button>
+      :<span className="ml-auto flex flex-wrap gap-2 items-center">
+        <select aria-label="Seat to draw" className="bg-(--color-bg-surface-raised) p-2 rounded" value={selected} onChange={e=>setSelected(e.target.value)}>
+          {assigned.map(s=><option key={s.seat_number} value={s.seat_number}>Seat {s.seat_number} · {s.student_name}{regions.some(r=>r.seat_number===s.seat_number)?' ✓':''}</option>)}
+        </select>
+        <Button variant="secondary" size="sm" onClick={()=>setRegions(r=>r.filter(x=>x.seat_number!==Number(selected)))}>Clear seat</Button>
+        <Button size="sm" disabled={!regions.length} onClick={()=>void saveSeats()}>Save {regions.length} seats</Button>
+      </span>}
+      {!assigned.length&&<span className="text-(--color-warning)">Upload the seating CSV for this exam to enable alerts.</span>}
+    </div>}
     {sample&&image&&<figure className="border-t border-(--color-border-default)">
       <figcaption className="p-4 text-body-sm">
-        Latest analyzed frame · {sample.people.length} visible {sample.people.length===1?'person':'people'} · {sample.heads.length} {sample.model_version==='public-baseline'?'faces':'heads'}
+        Latest analyzed frame · {sample.people.length} visible {sample.people.length===1?'person':'people'} · {sample.heads.length} {sample.model_version.startsWith('public-baseline')?'faces':'heads'}
         {sample.heads.some(head=>head.pose) && <span className="block text-(--color-text-muted)">Head angles are relative to the camera and are for viewing only.</span>}
       </figcaption>
       <div className="relative">
         <img className="block w-full" src={image} alt="Latest frame analyzed by the classroom camera"/>
         <Observations sample={sample}/>
+        <svg viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Seat regions for alerts"
+          className={'absolute inset-0 h-full w-full '+(mapping?'cursor-crosshair touch-none':'pointer-events-none')}
+          onPointerDown={e=>{if(!mapping||!selected)return;dragStart.current=point(e);e.currentTarget.setPointerCapture(e.pointerId);setDrag([...dragStart.current,...dragStart.current]);}}
+          onPointerMove={e=>{if(dragStart.current)setDrag([...dragStart.current,...point(e)]);}}
+          onPointerUp={finish} onPointerCancel={()=>{dragStart.current=null;setDrag(null);}}>
+          {regions.map(r=><g key={r.seat_number}><rect x={r.box[0]} y={r.box[1]} width={r.box[2]-r.box[0]} height={r.box[3]-r.box[1]}
+            fill={mapping?'#60a5fa22':'none'} stroke="#60a5fa" strokeWidth=".002"/>
+            <text x={r.box[0]+.006} y={r.box[1]+.03} fontSize=".025" fill="#60a5fa" stroke="#111827" strokeWidth=".002" paintOrder="stroke">Seat {r.seat_number}</text></g>)}
+          {drag&&<rect x={Math.min(drag[0],drag[2])} y={Math.min(drag[1],drag[3])} width={Math.abs(drag[2]-drag[0])} height={Math.abs(drag[3]-drag[1])} fill="#60a5fa33" stroke="#60a5fa" strokeWidth=".003"/>}
+        </svg>
       </div>
       <p className="px-4 py-2 text-label text-(--color-text-muted)">
-        {sample.model_version==='public-baseline'?'Public fallback model · device labels are uncertain':'Classroom model '+sample.model_version}
+        {sample.model_version.startsWith('public-baseline')?'Public fallback model'+(sample.model_version.endsWith('assist')?' + calculator/book assist':'')+' · the invigilator confirms every alert':'Classroom model '+sample.model_version}
       </p>
     </figure>}
   </section>;

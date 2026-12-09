@@ -223,3 +223,59 @@ def test_bundle_checksum_and_live_gate(tmp_path):
     (tmp_path / "proctor_objects.onnx").write_text("changed")
     with pytest.raises(ValueError, match="hash mismatch"):
         ClassroomModels(tmp_path, session_factory=factory)
+
+
+def test_assist_model_relabels_calculator_and_adds_books():
+    from app.vision.classroom_onnx import AssistedObjects
+
+    class Stub:
+        labels, calibrated, size, iou, limit, session = CLASSES["objects"], {"phone", "book"}, 320, .5, 50, None
+        thresholds = {"phone": .5, "calculator": .4, "book": .6}
+
+        def __init__(self, boxes):
+            self.boxes = boxes
+
+        def detect(self, image, *, book_preview=False):
+            return list(self.boxes)
+
+    main = Stub([Box("phone", .82, (10., 10., 50., 90.)), Box("phone", .70, (200., 10., 240., 90.))])
+    assist = Stub([Box("calculator", .66, (12., 12., 52., 88.)), Box("book", .75, (100., 100., 180., 160.)),
+                   Box("phone", .90, (300., 10., 340., 90.))])
+    found = AssistedObjects(main, assist).detect(np.zeros((320, 320, 3), dtype=np.uint8))
+    labels = sorted((b.label, b.xyxy[0]) for b in found)
+    # calculator relabelled, real phone kept, assist book added, assist phone ignored (main owns phones)
+    assert labels == [("book", 100.), ("calculator", 10.), ("phone", 200.)]
+
+
+def test_bundle_loads_optional_assist_model(tmp_path):
+    from app.vision.classroom_onnx import AssistedObjects
+
+    def checksum(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    files = {}
+    for task in CLASSES:
+        model = tmp_path / f"proctor_{task}.onnx"
+        model.write_bytes(task.encode())
+        config = tmp_path / f"proctor_{task}.json"
+        record = metadata(task)
+        record["files"] = {model.name: checksum(model)}
+        config.write_text(json.dumps(record))
+        files.update({path.name: checksum(path) for path in (model, config)})
+    (tmp_path / "manifest.json").write_text(json.dumps({"files": files}))
+    assist = tmp_path / "assist_objects.onnx"
+    assist.write_bytes(b"assist")
+    record = metadata("objects")
+    record["sha256"] = checksum(assist)
+    (tmp_path / "assist_objects.json").write_text(json.dumps(record))
+
+    def factory(model):
+        task = "objects" if model.stem == "assist_objects" else model.stem.removeprefix("proctor_")
+        n = len(CLASSES[task])
+        return SimpleNamespace(get_inputs=lambda:[SimpleNamespace(name="pixels",type="tensor(float)",shape=[1,3,320,320])],
+                               get_outputs=lambda:[SimpleNamespace(type="tensor(float)",shape=[1,n+4,20])])
+    models = ClassroomModels(tmp_path, session_factory=factory)
+    assert isinstance(models.detectors["objects"], AssistedObjects)
+    assist.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="Assist object model checksum"):
+        ClassroomModels(tmp_path, session_factory=factory)

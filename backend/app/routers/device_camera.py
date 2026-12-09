@@ -17,7 +17,7 @@ from app.routers.sessions import _visible_session
 from app.services.device_camera import MAX_IMAGE_BYTES, decode_frame, device_camera
 from app.services.device_camera_jobs import object_jobs
 from app.services.detection import get_detection_config
-from app.services.room_camera import RoomStart, RoomState
+from app.services.room_camera import RoomStart, RoomState, assign_box
 
 @asynccontextmanager
 async def object_job_lifespan(app):
@@ -101,6 +101,73 @@ async def classroom_start(session_id: UUID, user: CurrentUser = Depends(teacher)
     run = device_camera.start(user.user_id, session_id=str(session_id))
     run.classroom = overview
     return {'run_id': run.run_id, 'model_version': overview.version}
+
+
+@router.put('/api/device-camera/{run_id}/classroom/seats')
+async def classroom_seats(run_id: UUID, body: RoomStart, user: CurrentUser = Depends(teacher)):
+    """Seat regions over the whole-classroom view. The stream stays whole-room;
+    only detections inside a mapped seat with an assigned student can alert."""
+    enabled()
+    run = device_camera.get(str(run_id), user.user_id)
+    if run.classroom is None:
+        raise HTTPException(409, 'Start a whole-classroom camera first.')
+    async with acquire_connection() as conn:
+        students = await room_students(conn, run.session_id, user)
+    unknown = sorted({region.seat_number for region in body.regions} - set(students))
+    if unknown:
+        raise HTTPException(409, 'No active student is assigned to seat ' + ', '.join(map(str, unknown)) + ' in this exam.')
+    run.classroom_seats = RoomState.create(run, body.regions, {r.seat_number: students[r.seat_number] for r in body.regions})
+    return {'mapped_seats': len(body.regions), 'assigned_seats': len(students)}
+
+
+CLASSROOM_SIGNALS = {'phone': 'PHONE_DETECTED', 'book': 'UNAUTHORISED_OBJECT'}
+
+
+async def classroom_alerts(run, request, frame, result):
+    """Attribute whole-classroom detections to mapped seats and save review alerts."""
+    from app.vision.phone import DetectionEvent
+    seats = run.classroom_seats
+    idle = {'alerts': [], 'detections': [], 'alert_error': None, 'reviews': [],
+            'mapped_seats': 0 if seats is None else len(seats.seats)}
+    if seats is None:
+        return idle
+    async with acquire_connection() as conn:
+        current = await resolve_session_user(conn, request.cookies.get(settings.session_cookie_name))
+        students = await room_students(conn, run.session_id, current)
+        config = await get_detection_config(conn)
+    if any(students.get(seat) != student for seat, student in seats.students.items()):
+        # Keep the stream; a stale map must not attribute evidence to the wrong student.
+        run.classroom_seats = None
+        return {**idle, 'mapped_seats': 0,
+                'alert_error': 'The seating plan changed. Map the seats again to resume alerts.'}
+    now = time.monotonic()
+    grouped = {seat: [] for seat in seats.seats}
+    verified = []
+    for obj in result['objects']:
+        seat = assign_box(obj['box'], seats.regions)
+        obj['seat_number'] = seat
+        signal = CLASSROOM_SIGNALS.get(obj['label'])
+        if signal is None or seat is None or obj['tentative'] or obj['confidence'] is None:
+            continue
+        grouped[seat].append(DetectionEvent(signal, obj['confidence'], now, tuple(obj['box']),
+                                            obj['label'], f"classroom:{seat}:{obj['label']}"))
+        verified.append(obj)
+    alerts, errors, reviews = [], [], []
+    for seat, target in seats.seats.items():
+        scores = target.observe(grouped[seat], now, config)
+        alert, error = None, None
+        if scores:
+            alert, error = await save_alert(target, request, frame, scores,
+                                            evidence=seats.evidence(frame, seat, objects=verified))
+        observations = min(3, max((len(h) for h in target.histories.values()), default=0))
+        status = 'failed' if error else 'saved' if alert else 'cooldown' if scores else 'confirming' if observations else 'clear'
+        reviews.append({'seat_number': seat, 'observations': observations, 'status': status})
+        if alert:
+            alerts.append(alert)
+        if error:
+            errors.append(error)
+    return {'alerts': alerts, 'detections': await committed_detections(alerts, request),
+            'alert_error': next(iter(errors), None), 'reviews': reviews, 'mapped_seats': len(seats.seats)}
 
 
 @router.post('/api/sessions/{session_id}/device-camera/room/start', status_code=201)
@@ -442,9 +509,9 @@ async def start_object_job(run_id: UUID, request: Request,
         current = await authenticated(sample)
         if mode == 'classroom':
             await authorize_object_run(run, current, mode)
-            result = await device_camera.infer(run, data, frame_index)
+            image, result = await device_camera.infer(run, data, frame_index)
             await authorize_object_run(run, await authenticated(sample), mode)
-            return {**result, 'frame_index': frame_index}
+            return {**result, **await classroom_alerts(run, sample, image, result), 'frame_index': frame_index}
         if mode == 'room':
             return await room_frame(run_id, sample, frame_index, current)
         return await frame(run_id, sample, frame_index, False, current)

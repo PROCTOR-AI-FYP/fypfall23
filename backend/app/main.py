@@ -58,11 +58,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         await verify_redis_transport()
         await mqtt_service.start()
-        if settings.room_vision_warmup or settings.room_vision_bundle_manifest_sha256:
+        if settings.room_vision_warmup or settings.room_vision_bundle_manifest_sha256 or settings.room_vision_assist_manifest_sha256:
             from app.services.device_camera import device_camera
-            from app.services.vision_bundle import install_classroom_bundle, warm_classroom
+            from app.services.vision_bundle import install_assist_model, install_classroom_bundle, warm_classroom
 
             await install_classroom_bundle(settings)
+            try:
+                await install_assist_model(settings)
+            except Exception:
+                # The fallback and bundle models still serve monitoring without it.
+                logger.exception("calculator/book assist model could not be installed")
             if settings.room_vision_warmup:
                 await warm_classroom(device_camera)
         if storage_configured():

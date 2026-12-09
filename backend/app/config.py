@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     room_vision_mode: Literal['legacy', 'preview', 'live'] = 'legacy'
     room_vision_bundle_path: str = '/opt/proctorai/classroom-models'
     room_vision_bundle_manifest_sha256: str | None = None
+    room_vision_assist_manifest_sha256: str | None = None
     room_vision_warmup: bool = False
     room_vision_preview_person_onnx: str | None = None
     room_vision_preview_person_sha256: str | None = None

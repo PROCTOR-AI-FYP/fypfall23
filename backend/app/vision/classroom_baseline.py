@@ -37,9 +37,9 @@ class ClassroomBaseline:
             elif name == "book" and category.score >= .40:
                 found.append(Box(name,float(category.score),coords))
             elif name == "cell phone" and category.score >= .45:
-                # This model has no calculator class. A rectangle it calls a
-                # phone cannot distinguish an allowed calculator reliably.
-                found.append(Box("uncertain device",float(category.score),coords))
+                # This model has no calculator class. The optional assist model
+                # relabels calculators; the invigilator confirms every alert.
+                found.append(Box("phone",float(category.score),coords))
         return found
 
     def confirms_phone(self, frame, box):
@@ -48,7 +48,7 @@ class ClassroomBaseline:
         pad = max(16,.40*max(x2-x1,y2-y1))
         left,top = max(0,int(x1-pad)),max(0,int(y1-pad))
         right,bottom = min(w,int(x2+pad)+1),min(h,int(y2+pad)+1)
-        return any(item.label=="uncertain device" and item.confidence>=.50 and overlap(box,item.xyxy)>=.4
+        return any(item.label=="phone" and item.confidence>=.50 and overlap(box,item.xyxy)>=.4
                    for item in self._detect(frame[top:bottom,left:right],left,top))
 
     def detect(self, frame):

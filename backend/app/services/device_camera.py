@@ -69,6 +69,8 @@ class DeviceRun:
     observed_at: float | None = None
     room: object | None = None
     classroom: object | None = None
+    # Seat regions the teacher mapped over the whole-classroom view; alerts only.
+    classroom_seats: object | None = None
 
     def observe(self, events, now: float, config: DetectionConfig) -> dict[str, float] | None:
         """Three consecutive recognitions; allow actual hosted inference latency."""
@@ -113,6 +115,7 @@ class DeviceCameraService:
         self.model = None
         self.classroom_models = {}
         self.classroom_baseline = None
+        self.classroom_assist = None
         self.classroom_load_lock = asyncio.Lock()
         self.inference_lock = asyncio.Lock()
         self.head_slots = asyncio.Semaphore(2)
@@ -222,7 +225,7 @@ class DeviceCameraService:
         from app.vision.phone import PhoneDetector
         frame = decode_frame(data)
         if run.classroom is not None:
-            return run.classroom.scan(frame)
+            return frame, run.classroom.scan(frame)
         room = run.room
         if room is not None and room.scanner is not None:
             return (frame, *room.objects(frame, None))
@@ -288,7 +291,15 @@ class DeviceCameraService:
                 except Exception as exc:
                     logger.exception('Could not load the classroom fallback model')
                     raise HTTPException(503, 'Classroom models could not be loaded.') from exc
-        return ClassroomOverview(models, self.classroom_baseline)
+            if models is None and self.classroom_assist is None:
+                from app.vision.classroom_onnx import cpu_session, load_assist
+                try:
+                    self.classroom_assist = await asyncio.to_thread(
+                        load_assist, settings.room_vision_bundle_path, lambda graph: cpu_session(graph, 4))
+                except Exception:
+                    # Monitoring continues on the fallback model alone.
+                    logger.exception('Could not load the calculator/book assist model')
+        return ClassroomOverview(models, self.classroom_baseline, None if models else self.classroom_assist)
 
     def _load_model(self):
         from app.vision.grounding import GroundingModel

@@ -15,9 +15,11 @@ class Track:
 
 
 class ClassroomOverview:
-    def __init__(self, models, baseline=None):
+    def __init__(self, models, baseline=None, assist=None):
         self.models = models
         self.baseline = baseline
+        # Calculator/book helper for the fallback path. Bundle models wrap it in AssistedObjects.
+        self.assist = assist
         self.tracks = {}
         self.next_id = 0
         self.frame_shape = None
@@ -25,7 +27,9 @@ class ClassroomOverview:
 
     @property
     def version(self):
-        return self.models.version if self.models else "public-baseline"
+        if self.models:
+            return self.models.version
+        return "public-baseline-assist" if self.assist else "public-baseline"
 
     def people_tracks(self, boxes, now):
         current = [box for box in boxes if box.label == "person"]
@@ -48,7 +52,7 @@ class ClassroomOverview:
         return assigned
 
     def scan(self, frame, *, now=None):
-        from app.vision.classroom_onnx import Box, verify_preview_devices
+        from app.vision.classroom_onnx import Box, merge_assist, verify_preview_devices
 
         clock = time.monotonic()
         h, w = frame.shape[:2]
@@ -57,6 +61,8 @@ class ClassroomOverview:
             self.frame_shape = (h,w)
         if self.models is None:
             people, _, objects = self.baseline.detect(frame)
+            if self.assist is not None:
+                objects = merge_assist(objects, self.assist.detect(frame, book_preview=True))
             heads = []
         else:
             detectors = self.models.detectors
@@ -111,7 +117,7 @@ class ClassroomOverview:
         return {
             "people": [wire(box, key) for key,box in tracks],
             "heads": reported_heads,
-            "objects": [wire(box, i, tentative=box.label == "phone" or box.label == "book" and box.confidence < book_floor)
+            "objects": [wire(box, i, tentative=box.label == "book" and box.confidence < book_floor)
                         for i,box in enumerate(objects)],
             "model_version": self.version,
             "ai_seconds": time.monotonic() - clock,
