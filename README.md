@@ -1,9 +1,9 @@
 # ProctorAI
 
-Exam proctoring with Google sign-in and five institutional roles. The current
-local camera integration detects phones and books and monitors calibrated head
-pose. Alerts are attributed to a registered exam seat and enter the existing
-teacher review → HOD decision → penalty → student appeal workflow.
+Exam proctoring with Google sign-in and five institutional roles. The Teacher
+Live Monitor uses one classroom camera to display anonymous people, head and
+object observations. Saved cases are handled through teacher review, HOD
+decision and student appeal.
 
 ## Current local website
 
@@ -16,8 +16,9 @@ First-time Windows setup (tested with Node 24 and Python 3.14):
 ```powershell
 npm ci
 python -m venv venv
-.\venv\Scripts\python.exe -m pip install -r ai-engine/requirements.txt -r backend/requirements.txt
+.\venv\Scripts\python.exe -m pip install -r ai-engine/requirements.txt -r backend/requirements.txt -r backend/requirements-vision.txt
 .\venv\Scripts\python.exe ai-engine/prepare_models.py
+.\venv\Scripts\python.exe backend/prepare_vision_models.py --classroom-baseline-only
 # Configure backend/.env and frontend Supabase settings; see the guide below.
 .\scripts\start-local.ps1
 ```
@@ -27,18 +28,18 @@ The launcher enables the local camera and adds exact localhost/127.0.0.1 origins
 without disabling CSRF protection. `/api` and `/socket.io` use the same-origin
 Vite proxy; set `VITE_API_BASE_URL=` for local development.
 
-A Controller schedules an exam and assigns its Teacher. Students must have
-signed in; the Teacher uploads a resolved seat CSV, starts the exam, opens
-**Live Monitor**, selects the registered student seat and starts the camera.
-Set the neutral head pose in normal exam posture. The camera handles **one
-clearly visible student at a time**, rather than automatic full-hall attribution.
+A Controller schedules an exam and assigns its Teacher. The Teacher starts
+the exam, opens **Live Monitor** and starts the classroom camera. **Room
+observations** updates as frames are checked. Head angles are camera-relative
+and for viewing only. Saved review alerts appear in the same sidebar.
 
 **CSV Imports** automates setup from the supplied templates: Admins can upload
 student rosters, classroom inventory, exam schedules and invigilator assignments
 together. Exam Controllers can upload schedules and assignments. Preview checks
 every row and its links; importing saves the entire valid batch together, skips
-exact matches and refreshes the connected portals. Teachers keep the seat-map
-upload workflow, with reusable templates and a seat generator on Session Setup.
+exact matches and refreshes the connected portals. Session Setup uses the
+saved exam and classroom inventory. A seat map is optional for historical
+integrations and is absent from the current website workflow.
 
 See [the local platform guide](backend/LOCAL_PLATFORM.md) for roles, live updates,
 evidence, operational limits and validation. Model weights, private captures,

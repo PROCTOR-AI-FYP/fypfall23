@@ -17,7 +17,6 @@ const CameraCheck = lazy(() => import('./pages/CameraCheck').then(module => ({ d
 const AdminDashboard = lazy(() => import('./pages/admin/Dashboard').then(module => ({ default: module.AdminDashboard })));
 const UserManagement = lazy(() => import('./pages/admin/UserManagement').then(module => ({ default: module.UserManagement })));
 const ClassroomManagement = lazy(() => import('./pages/admin/ClassroomManagement').then(module => ({ default: module.ClassroomManagement })));
-const SeatPolygonEditor = lazy(() => import('./pages/admin/SeatPolygonEditor').then(module => ({ default: module.SeatPolygonEditor })));
 const ThresholdConfiguration = lazy(() => import('./pages/admin/ThresholdConfiguration').then(module => ({ default: module.ThresholdConfiguration })));
 const AuditLogViewer = lazy(() => import('./pages/admin/AuditLogViewer').then(module => ({ default: module.AuditLogViewer })));
 
@@ -64,7 +63,6 @@ export default function App() {
               <Route path="/admin/users" element={<ProtectedRoute allowedRoles={[Role.Admin]}><UserManagement /></ProtectedRoute>} />
               <Route path="/admin/imports" element={<ProtectedRoute allowedRoles={[Role.Admin]}><CsvImports /></ProtectedRoute>} />
               <Route path="/admin/classrooms" element={<ProtectedRoute allowedRoles={[Role.Admin]}><ClassroomManagement /></ProtectedRoute>} />
-              <Route path="/admin/classrooms/:id/seats" element={<ProtectedRoute allowedRoles={[Role.Admin]}><SeatPolygonEditor /></ProtectedRoute>} />
               <Route path="/admin/thresholds" element={<ProtectedRoute allowedRoles={[Role.Admin]}><ThresholdConfiguration /></ProtectedRoute>} />
               <Route path="/admin/audit-log" element={<ProtectedRoute allowedRoles={[Role.Admin]}><AuditLogViewer /></ProtectedRoute>} />
 

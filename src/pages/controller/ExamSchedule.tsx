@@ -8,7 +8,6 @@ import { FormField, Input, Select } from '@/components/ui/FormElements';
 import * as api from '@/lib/api';
 import type { Classroom, ExamScheduleEntry } from '@/lib/types';
 import { SessionStatus } from '@/lib/types';
-import { SetupToolkit } from '@/components/setup/SetupToolkit';
 
 export function ExamSchedule() {
   const liveRevision = useLiveRevision();
@@ -63,7 +62,6 @@ export function ExamSchedule() {
         </Button>
       </div>
 
-      <div className="mb-5"><SetupToolkit/></div>
       <DataTable columns={columns} data={exams} loading={loading} error={error} onRetry={load} searchable rowKey={e=>e.id} />
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title="Schedule Exam"

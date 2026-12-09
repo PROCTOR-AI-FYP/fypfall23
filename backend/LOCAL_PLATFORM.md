@@ -12,27 +12,24 @@ resets the configured database. Secrets remain in ignored environment files.
 1. Admin provisions the real staff accounts, classrooms and detection policy.
    Staff roles come from Admin provisioning; Google sign-in cannot claim a role.
 2. Exam Controller schedules an exam for today and assigns its Teacher.
-3. Students sign in with their institutional registration emails. The Teacher
-   uploads a CSV with `seat_number,student_reg_no`; every monitored seat must
-   resolve to an active, registered student.
-4. Teacher starts the scheduled exam, opens Live Monitor, selects the student
-   seat and starts this PC's webcam. Close other programs using the camera.
-5. Phones and books appear in the feed. Set neutral head pose while facing
-   forward in normal exam posture and holding still for two seconds.
-6. Stable object detections above the configured review thresholds save an
-   annotated image, detection and pending case. Head pose alone is a warning;
-   sustained head movement can accompany an object alert as context.
+3. Students sign in with their institutional registration emails.
+4. The Teacher starts the scheduled exam, opens Live Monitor, and starts the
+   classroom camera. Close other programs using the camera.
+5. The camera panel displays the latest analyzed frame. Room observations
+   include anonymous people, heads and objects. Camera-relative angles appear
+   for clear faces. Invigilators can use these observations to inspect the room.
+6. The Live Alerts panel lists any already saved review events for this exam,
+   including events from authorized integrations. The classroom feed only
+   displays anonymous observations.
 7. Teacher reviews or dismisses an alert. HOD handles confirmation, penalties
    and appeals. Students see only their own case records and may appeal a penalty.
    Controller sees scheduling/history/statistics; Admin sees users/configuration/audit.
    Students can download their active decision notice as a text document. Accepted
    appeals show the penalty as revoked and prevent downloading it as an active notice.
 
-Role and object access checks apply on the API, camera feed and evidence image.
-The capture stops if the exam ends, its invigilator changes, the selected student
-changes or becomes inactive, or the policy/session check loses connectivity.
-The selected student is checked again in the transaction before saving evidence;
-the live alert is emitted after the case has committed.
+The API checks the assigned teacher and active exam before accepting and
+delivering classroom samples. Scored events from other integrations recheck
+attribution before saving evidence and notify reviewers after commit.
 
 ## CSV setup imports
 
@@ -40,8 +37,7 @@ Use **CSV Imports** in the Admin or Exam Controller sidebar. Download the blank
 templates, fill them with real records, select the files and preview the batch.
 Admins can import student rosters, classroom inventory, exam schedules and
 invigilator assignments together. Exam Controllers can import schedules and
-assignments for existing classrooms. Teachers retain the session seat-assignment
-workflow; HODs and Students do not have setup-import access.
+assignments for existing classrooms. Admins and Exam Controllers manage imports.
 
 The importer connects rooms by name and invigilators by registered teacher email.
 Assignments match course code, date, start/end times and room. New rooms and exams
@@ -55,7 +51,7 @@ teacher clashes block the complete batch. Commit revalidates the preview against
 current records and saves records, audits and assignment notifications in one
 transaction. A failure rolls back the complete import. Existing roles and account
 activation are never changed by a CSV. Imported students still complete Google
-sign-in; camera seat polygons still need alignment with the real camera view.
+sign-in.
 
 The endpoints are `POST /api/imports/preview` and `POST /api/imports/commit`.
 Both require an authenticated permitted role and the normal CSRF header. Submit
@@ -71,9 +67,9 @@ Role changes and account removal disconnect the affected sockets. Reconnection
 refreshes the UI; a five-second refresh runs when the socket is disconnected.
 Background refreshes preserve open forms and do not replace errors with mock data.
 
-Teacher sidebar links list actual assigned sessions, rather than demo IDs.
-Selecting an alerted seat opens its matching review panel. Notification badges,
-case lists, appeals, reports and dashboard counts read persisted data.
+Teacher sidebar links list assigned sessions. Open a saved alert from Live
+Monitor to review it. Notification badges, case lists, appeals, reports and
+dashboard counts read persisted data.
 
 ## Evidence and detector limits
 

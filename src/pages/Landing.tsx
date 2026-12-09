@@ -291,8 +291,8 @@ export function LandingPage() {
 
             <div className="flex flex-col items-center p-3 rounded-xl bg-(--color-bg-surface)/60 border border-(--color-border-default)/60 backdrop-blur-xs shadow-2xs hover:border-(--color-accent-primary)/30 transition-colors">
               <Cpu size={18} className="text-(--color-accent-primary) mb-1.5" />
-              <span className="font-[Sora] text-[13px] font-semibold text-(--color-text-primary)">Student Seat Mapping</span>
-              <span className="text-[11px] text-(--color-text-muted)">Registered exam assignments</span>
+              <span className="font-[Sora] text-[13px] font-semibold text-(--color-text-primary)">Whole-Class View</span>
+              <span className="text-[11px] text-(--color-text-muted)">One camera, multiple people</span>
             </div>
 
             <div className="flex flex-col items-center p-3 rounded-xl bg-(--color-bg-surface)/60 border border-(--color-border-default)/60 backdrop-blur-xs shadow-2xs hover:border-(--color-accent-primary)/30 transition-colors">

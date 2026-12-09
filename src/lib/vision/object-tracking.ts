@@ -1,5 +1,5 @@
 // Appearance tracking is display-only; server observations create evidence.
-export interface CameraObject {label:string;type:string;confidence:number;track_id:number|string;confirmed:boolean;box:number[]}
+export interface CameraObject {label:string;type:string;confidence:number;track_id:number|string;confirmed:boolean;box:number[];tentative?:boolean}
 interface Sample {values:number[];norm:number;mean:number}
 interface Candidate {x:number;y:number;scale:number;angle:number}
 interface Patch extends Sample {

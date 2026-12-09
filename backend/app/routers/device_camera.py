@@ -82,6 +82,27 @@ async def verify_room(conn, run, user):
         raise HTTPException(409, 'The CSV roster changed. Remap the classroom and restart monitoring.')
 
 
+async def verify_classroom(conn, session_id, user):
+    if user.role != Role.TEACHER:
+        raise HTTPException(403, 'Only the assigned invigilator can monitor this room.')
+    session = await _visible_session(conn, UUID(session_id), user)
+    if session['status'] != 'in_progress':
+        raise HTTPException(409, 'This exam is no longer in progress.')
+
+
+@router.post('/api/sessions/{session_id}/device-camera/classroom/start', status_code=201)
+async def classroom_start(session_id: UUID, user: CurrentUser = Depends(teacher)):
+    enabled()
+    async with acquire_connection() as conn:
+        await verify_classroom(conn, str(session_id), user)
+    overview = await device_camera.prepare_overview()
+    async with acquire_connection() as conn:
+        await verify_classroom(conn, str(session_id), user)
+    run = device_camera.start(user.user_id, session_id=str(session_id))
+    run.classroom = overview
+    return {'run_id': run.run_id, 'model_version': overview.version}
+
+
 @router.post('/api/sessions/{session_id}/device-camera/room/start', status_code=201)
 async def room_start(session_id: UUID, body: RoomStart, user: CurrentUser = Depends(teacher)):
     enabled()
@@ -89,9 +110,20 @@ async def room_start(session_id: UUID, body: RoomStart, user: CurrentUser = Depe
         students = await room_students(conn,str(session_id),user)
     if not students or set(students) != {r.seat_number for r in body.regions}:
         raise HTTPException(409, 'Map every active CSV student seat once before starting room monitoring.')
+    mode = settings.room_vision_mode
+    models = await device_camera.prepare_classroom(mode)
+    if models is not None:
+        async with acquire_connection() as conn:
+            if students != await room_students(conn,str(session_id),user):
+                raise HTTPException(409, 'The CSV roster changed. Remap the classroom and restart monitoring.')
     run = device_camera.start(user.user_id,session_id=str(session_id))
     run.room = RoomState.create(run,body.regions,students)
-    return {'run_id':run.run_id,'mapped_seats':len(students)}
+    if models is not None:
+        from app.services.classroom_scan import ClassroomScan
+        run.room.scanner = ClassroomScan(models)
+    run.room.mode = mode
+    return {'run_id':run.run_id,'mapped_seats':len(students),'mode':mode,
+            'model_version':models.version if models is not None else None}
 
 
 @router.get('/api/sessions/{session_id}/device-camera/seats')
@@ -182,6 +214,8 @@ async def committed_detections(alerts, request):
 async def calibrate_head(run_id: UUID, user: CurrentUser = Depends(teacher)):
     enabled()
     run = device_camera.get(str(run_id),user.user_id)
+    if run.classroom is not None:
+        raise HTTPException(409, 'Head visibility in the classroom feed needs no calibration.')
     if not run.session_id:
         raise HTTPException(409,'Server head verification requires an active exam.')
     async with acquire_connection() as conn:
@@ -199,6 +233,8 @@ async def calibrate_head(run_id: UUID, user: CurrentUser = Depends(teacher)):
 async def head_frame(run_id: UUID, request: Request, frame_index: int = Query(ge=0), user: CurrentUser = Depends(teacher)):
     enabled()
     run = device_camera.get(str(run_id),user.user_id)
+    if run.classroom is not None:
+        raise HTTPException(409, 'Use the whole-classroom endpoint for this camera.')
     if run.room is not None:
         raise HTTPException(409,'Use room verification for this camera.')
     if not run.session_id:
@@ -264,26 +300,19 @@ async def room_head_frame(run_id: UUID, request: Request, frame_index: int = Que
                           user: CurrentUser = Depends(teacher)):
     enabled()
     run = device_camera.get(str(run_id),user.user_id)
+    if run.classroom is not None:
+        raise HTTPException(409, 'Use the whole-classroom endpoint for this camera.')
     async with acquire_connection() as conn:
         await verify_room(conn,run,user)
     image,states = await device_camera.verify_head(run,await camera_sample(request),frame_index)
     async with acquire_connection() as conn:
         current = await resolve_session_user(conn,request.cookies.get(settings.session_cookie_name))
         await verify_room(conn,run,current)
-        config = await get_detection_config(conn)
-    alerts,errors = [],[]
+    # A fixed classroom camera sees different neutral angles at different seats.
+    # These observations help inspect camera coverage but carry no case weight.
     for state in states:
-        # Use the returned sample's state, not a later mutable detector value.
-        score = .85 if state['sustained'] else 0.
-        state['review_enabled'] = (score >= config.thresholds[BehaviourType.HEAD_POSE_VIOLATION]
-            and config.composite({BehaviourType.HEAD_POSE_VIOLATION:score})>=.75)
-        if score and score >= config.thresholds[BehaviourType.HEAD_POSE_VIOLATION]:
-            target = run.room.seats[state['seat_number']]
-            alert,error = await save_alert(target,request,image,{'HEAD_POSE_VIOLATION':score},
-                evidence=run.room.evidence(image,target.seat_number))
-            if alert: alerts.append(alert)
-            if error: errors.append(error)
-    return {'seats':states,'alerts':alerts,'detections':await committed_detections(alerts,request),'alert_error':next(iter(errors),None),
+        state['review_enabled'] = False
+    return {'seats':states,'alerts':[],'detections':[],'alert_error':None,
             'image_size':[image.shape[1],image.shape[0]]}
 
 
@@ -294,29 +323,38 @@ async def room_frame(run_id: UUID, request: Request, frame_index: int = Query(ge
     run = device_camera.get(str(run_id),user.user_id)
     async with acquire_connection() as conn:
         await verify_room(conn,run,user)
-    captured_head = request.scope.get('proctorai_object_head_context')
-    if captured_head is None:
-        now = time.monotonic()
-        head_epoch = run.head_epoch
-        sampled_heads = {seat:target.head_score for seat,target in run.room.seats.items()
-                         if now-target.head_verified_at<1}
-    else:
-        head_epoch, captured_scores = captured_head
-        sampled_heads = dict(captured_scores)
+        room = run.room
+    if room.frame_lock.locked():
+        raise HTTPException(429, 'The previous room sample is still being processed.', headers={'Retry-After':'1'})
+    async with room.frame_lock:
+        return await process_room_sample(run, request, frame_index)
+
+
+async def process_room_sample(run, request, frame_index):
     scene,target,events,objects,seconds,warning = await device_camera.infer(run,await camera_sample(request),frame_index)
     async with acquire_connection() as conn:
         current = await resolve_session_user(conn,request.cookies.get(settings.session_cookie_name))
         await verify_room(conn,run,current)
-        config = await get_detection_config(conn)
+        room = run.room
+        config = await get_detection_config(conn) if room.mode != 'preview' else None
+    if run.stopped:
+        raise HTTPException(410, 'Camera was stopped.')
+    scan = room.scanner
+    tracking = scan.status if scan is not None else None
+    if room.mode == 'preview':
+        return {'objects':objects,'ai_seconds':seconds,'frame_index':frame_index,'alert':None,
+                'alerts':[],'detections':[],'alert_error':None,'warning':warning,
+                'checked_seat':None,'mapped_seats':len(room.seats),'reviews':[],
+                'review_observations':0,'review_status':'preview','tracking':tracking}
     whole_room = target is None
-    batches = [(target,events)] if target is not None else [(run.room.seats[seat],sample) for seat,sample in events.items()]
+    batches = [(target,events)] if target is not None else [(room.seats[seat],sample) for seat,sample in events.items()]
     alerts,errors,reviews = [],[],[]
     for target,observations_in_frame in batches:
         scores = target.observe(observations_in_frame,time.monotonic(),config)
-        if scores and head_epoch == run.head_epoch and sampled_heads.get(target.seat_number,0.) >= config.thresholds[BehaviourType.HEAD_POSE_VIOLATION]:
-            scores['HEAD_POSE_VIOLATION'] = sampled_heads[target.seat_number]
-        alert,error = await save_alert(target,request,scene,scores,
-            evidence=run.room.evidence(scene,target.seat_number,objects=objects))
+        alert,error = (None, None)
+        if scores:
+            alert,error = await save_alert(target,request,scene,scores,
+                evidence=room.evidence(scene,target.seat_number,objects=objects))
         observations = min(3,max((len(h) for h in target.histories.values()),default=0))
         if error:
             decision = 'failed'
@@ -330,16 +368,23 @@ async def room_frame(run_id: UUID, request: Request, frame_index: int = Query(ge
         if alert:alerts.append(alert)
         if error:errors.append(error)
     priority = ['failed','saved','confirming','cooldown','below_review_cutoff','below_signal_threshold','no_verified_object']
-    review_status = min((r['status'] for r in reviews),key=priority.index)
+    review_status = min((r['status'] for r in reviews),key=priority.index,default='no_verified_object')
     return {'objects':objects,'ai_seconds':seconds,'frame_index':frame_index,
             'alert':next(iter(alerts),None),'alerts':alerts,'detections':await committed_detections(alerts,request),'alert_error':next(iter(errors),None),
             'warning':warning,'checked_seat':None if whole_room else batches[0][0].seat_number,
-            'mapped_seats':len(run.room.seats),'reviews':reviews,
-            'review_observations':max(r['observations'] for r in reviews),'review_status':review_status}
+            'mapped_seats':len(room.seats),'reviews':reviews,'tracking':tracking,
+            'review_observations':max((r['observations'] for r in reviews),default=0),'review_status':review_status}
 
 
 async def authorize_object_run(run, user, mode):
-    if mode == 'room':
+    if mode == 'classroom':
+        if run.classroom is None:
+            raise HTTPException(409, 'Start a whole-classroom camera first.')
+        async with acquire_connection() as conn:
+            await verify_classroom(conn, run.session_id, user)
+    elif run.classroom is not None:
+        raise HTTPException(409, 'Use whole-classroom monitoring for this camera.')
+    elif mode == 'room':
         async with acquire_connection() as conn:
             await verify_room(conn, run, user)
     elif run.room is not None:
@@ -372,7 +417,7 @@ def detached_sample(request, data, captured_head):
 @router.post('/api/device-camera/{run_id}/object-jobs', status_code=202)
 async def start_object_job(run_id: UUID, request: Request,
                            frame_index: int = Query(ge=0, le=2147483647),
-                           mode: Literal['single', 'room'] = Query('single'),
+                           mode: Literal['single', 'room', 'classroom'] = Query('single'),
                            user: CurrentUser = Depends(authenticated)):
     enabled()
     run = device_camera.get(str(run_id), user.user_id)
@@ -382,12 +427,9 @@ async def start_object_job(run_id: UUID, request: Request,
         raise HTTPException(429, 'Object checker is busy; the camera preview continues.',
                             headers={'Retry-After': '1'})
     data = await camera_sample(request)
-    now = time.monotonic()
-    if mode == 'room':
-        captured_head = (run.head_epoch, tuple(
-            (seat, target.head_score) for seat, target in run.room.seats.items()
-            if now - target.head_verified_at < 1))
-    else:
+    captured_head = None
+    if mode == 'single':
+        now = time.monotonic()
         captured_head = (run.head_epoch,
                          run.head_score if now - run.head_verified_at < 1 else 0.)
     # Reject malformed/oversized images before accepting background work.
@@ -396,6 +438,11 @@ async def start_object_job(run_id: UUID, request: Request,
 
     async def check():
         current = await authenticated(sample)
+        if mode == 'classroom':
+            await authorize_object_run(run, current, mode)
+            result = await device_camera.infer(run, data, frame_index)
+            await authorize_object_run(run, await authenticated(sample), mode)
+            return {**result, 'frame_index': frame_index}
         if mode == 'room':
             return await room_frame(run_id, sample, frame_index, current)
         return await frame(run_id, sample, frame_index, False, current)
@@ -410,7 +457,8 @@ async def object_job_result(run_id: UUID, job_id: UUID,
     enabled()
     run = device_camera.get(str(run_id), user.user_id)
     try:
-        await authorize_object_run(run, user, 'room' if run.room is not None else 'single')
+        mode = 'classroom' if run.classroom is not None else 'room' if run.room is not None else 'single'
+        await authorize_object_run(run, user, mode)
     except HTTPException:
         device_camera.stop(run)
         object_jobs.discard_run(run.run_id)

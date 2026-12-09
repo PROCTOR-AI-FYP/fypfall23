@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     device_camera_enabled: bool = True
     device_camera_model_path: str = '/opt/proctorai/grounding-dino-tiny'
     device_camera_head_model_path: str = '/opt/proctorai/face_landmarker.task'
+    room_vision_mode: Literal['legacy', 'preview', 'live'] = 'legacy'
+    room_vision_bundle_path: str = '/opt/proctorai/classroom-models'
+    room_vision_preview_person_onnx: str | None = None
+    room_vision_preview_person_sha256: str | None = None
+    classroom_baseline_model_path: str = '/opt/proctorai/efficientdet_lite0.tflite'
 
     # --- Core institutional rule ---
     # Comma-separated list of institutional email domains. The first is the

@@ -1,5 +1,13 @@
 # Room monitoring and review scoring
 
+Teacher → Live Monitor now uses one classroom camera. It displays anonymous
+people, head and object observations as frames are checked, alongside saved
+review alerts. The classroom feed requires no seat map or calibration and
+does not create cases. See [Classroom models](classroom-model-installation.md).
+
+The following sections document the previous seat-mapped monitor and the
+scoring rules used by existing verified integrations.
+
 Teacher → Live Monitor uses the selected exam's saved CSV assignments. The
 seating plan shows student names and registration numbers, distinguishes empty
 seats, and displays the saved classroom polygons when available. REST live
@@ -16,19 +24,18 @@ reconciliation refreshes it even if Socket.IO misses a change.
    Valid camera regions are remembered in the current browser tab for the same
    camera, image dimensions, exam, and roster. Review them before reusing them.
    No camera photos are stored in browser storage.
-3. Begin room monitoring. Ask students to face forward and select **Set neutral
-   for all seats**. Each seat calibrates independently. Faces need at least
-   60 × 70 captured pixels; enlarging a blurry face cannot establish valid angles.
+3. Begin room monitoring. Check **Face visibility by seat** to see which seats
+   have a clear face in the latest check. Students can stay in their normal exam
+   posture. The current estimator requires at least 60 × 70 captured pixels for
+   a clear-face result. Small or obscured faces appear as coverage limitations.
 4. Inspecting a seat only highlights that camera region. Detection attribution
    continues across the entire mapped room. Keep the camera fixed. Stop and
    remap it after changing the position, lens, resolution, or seating roster.
 
-The hosted service bounds each room to 64 mapped seats. Face estimation uses
-independent native seat crops, with one shared MediaPipe IMAGE inference source
-and separate calibrated rotation/timing state per seat. This avoids short-range
-face detection losing faces in a wide-room image and avoids VIDEO tracking
-carrying one seat's face into another crop. Multiple faces, unclear faces, and
-faces straddling seat regions cannot establish an attributed head warning.
+The current room workflow bounds each room to 64 mapped seats. Browser face
+visibility uses separate seat crops and one shared MediaPipe IMAGE detector.
+This avoids carrying a face from one seat crop into another. Multiple faces,
+unclear faces, and faces straddling seat regions are marked as uncertain.
 
 Live Monitor opens the previous **Live camera** by default: one assigned student
 in the full camera view, with device head tracking and the original phone/book
@@ -37,14 +44,11 @@ checker. Select the student seat, start the camera, and set neutral pose. The
 required to use the restored live camera. Switching modes releases the previous
 camera and verification run. The CSV seating plan and alert feed remain shared.
 
-In Classroom mapping, each mapped seat also
-has its own browser head-pose tracker and native image crop, using the shared
-MediaPipe IMAGE model. All student cards keep their yaw, pitch, and roll visible;
-highlighting a seat does not restrict tracking or hide another student's pose.
-Device angles are responsive preview data only. The server independently checks
-camera images and the administrator's policy before creating evidence or cases.
-Object overlay tracking stays inside each student's mapped region and never
-supplies scores or ownership to the server.
+In Classroom mapping, the browser uses face visibility as a camera placement
+aid. The room head endpoint remains available to existing clients for diagnostics.
+Classroom review uses verified objects alone. Head observations carry no score
+or case eligibility in either classroom endpoint. Object overlay tracking stays
+inside each student's mapped region and serves as preview feedback.
 
 Object checks upload a frame once and receive an authenticated job identifier.
 The website then polls that same result; expensive inference is independent of
@@ -94,7 +98,7 @@ recognition confidence remains unchanged in the camera overlays.
 - Three consecutive recognitions of the same track must span at least three
   seconds. Missing recognition, a gap over 30 seconds, or stricter thresholds
   that invalidate previous scores resets that track's confirmation history.
-- Head pose requires neutral calibration and a continuous violation lasting
+- Single-student head pose requires neutral calibration and a continuous violation lasting
   two seconds: absolute yaw > 30°, or relative pitch < −20°, with hysteresis.
   Sustained, server-image-verified head pose supplies strength .85. Missing,
   ambiguous, unreliable, or interrupted face observations reset the timer.

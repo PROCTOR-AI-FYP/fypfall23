@@ -6,6 +6,7 @@ Never infer a student from face-list ordering or copy a room warning to all seat
 from __future__ import annotations
 
 import math
+import asyncio
 import time
 from dataclasses import dataclass, field
 
@@ -83,6 +84,9 @@ class RoomState:
     previous_faces: dict = field(default_factory=dict)
     wide_detector: object | None = None
     wide_samples: int = 0
+    scanner: object | None = None
+    mode: str = 'legacy'
+    frame_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @classmethod
     def create(cls, run, regions, students):
@@ -158,6 +162,8 @@ class RoomState:
         from app.vision.phone import PhoneDetector
         from dataclasses import replace
         self.check_shape(frame)
+        if self.scanner is not None:
+            return self.scanner.scan(self, frame)
         elapsed = 0.
         # Periodic native checks also cover small objects in other seats while
         # a readily visible object remains in the wide image.

@@ -1,10 +1,8 @@
-import { RoomCamera } from '@/components/monitoring/RoomCamera';
-import { DeviceCamera } from '@/components/monitoring/DeviceCamera';
-import { SessionSeatPlan } from '@/components/monitoring/SessionSeatPlan';
+import { ClassroomCamera, type RoomSample } from '@/components/monitoring/ClassroomCamera';
 import { useLiveRevision } from '@/lib/live-context';
 import { useEffect, useState, useRef } from 'react';
 import { useParams,useNavigate } from 'react-router-dom';
-import { Grid3x3, Box, StopCircle } from 'lucide-react';
+import { StopCircle } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { BehaviorChip } from '@/components/ui/Chips';
 import { ConfidenceBar, LoadingState } from '@/components/ui/DataDisplay';
@@ -23,12 +21,10 @@ function MonitorSession({id}:{id?:string}) {
   const navigate=useNavigate();
   const [session, setSession] = useState<ExamSession | null>(null);
   const [detections, setDetections] = useState<DetectionEvent[]>([]);
-  const [seatMap,setSeatMap]=useState<api.SessionSeatMap|null>(null);
+  const [roomSample,setRoomSample]=useState<RoomSample|null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [feedError,setFeedError]=useState('');
-  const [view, setView] = useState<'2d' | '3d'>('2d');
-  const [cameraMode,setCameraMode]=useState<'live'|'room'>('live');
   const [feed]=useState(()=>new LiveAlertFeed(id||''));
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const alertListRef=useRef<HTMLDivElement>(null);
@@ -42,10 +38,9 @@ function MonitorSession({id}:{id?:string}) {
     Promise.all([
       api.getSession(id),
       api.getDetectionEvents(id),
-      api.getSessionSeatMap(id),
-    ]).then(([sessionRes, detectionsRes,map]) => {
+    ]).then(([sessionRes, detectionsRes]) => {
       if(cancelled)return;
-      setError('');setSeatMap(map);
+      setError('');
       setSession(sessionRes.data);
       if(feed.reconcile(snapshot,detectionsRes.data))setDetections(feed.list());
       setLoading(false);
@@ -107,14 +102,6 @@ function MonitorSession({id}:{id?:string}) {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <div className="flex bg-(--color-bg-surface-raised) rounded-[6px] p-0.5 border border-(--color-border-default)">
-            <button onClick={() => setView('2d')} className={`px-3 py-1.5 rounded-[4px] text-label font-medium transition-colors cursor-pointer ${view === '2d' ? 'bg-(--color-bg-surface) text-(--color-text-primary) shadow-[var(--shadow-surface)]' : 'text-(--color-text-muted)'}`}>
-              <Grid3x3 size={14} className="inline mr-1" />2D
-            </button>
-            <button onClick={() => setView('3d')} className={`px-3 py-1.5 rounded-[4px] text-label font-medium transition-colors cursor-pointer ${view === '3d' ? 'bg-(--color-bg-surface) text-(--color-text-primary) shadow-[var(--shadow-surface)]' : 'text-(--color-text-muted)'}`}>
-              <Box size={14} className="inline mr-1" />Perspective
-            </button>
-          </div>
           {session.status === 'In Progress' && (
             <Button variant="danger" onClick={handleEndSession}>
               <StopCircle size={16} /> End session
@@ -124,18 +111,27 @@ function MonitorSession({id}:{id?:string}) {
       </div>
 
       <div className="live-monitor-grid">
-        {/* Main: Seat Grid */}
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2 mb-3" role="group" aria-label="Camera monitoring mode">
-            <Button variant={cameraMode==='live'?'primary':'secondary'} aria-pressed={cameraMode==='live'} onClick={()=>setCameraMode('live')}>Live camera</Button>
-            <Button variant={cameraMode==='room'?'primary':'secondary'} aria-pressed={cameraMode==='room'} onClick={()=>setCameraMode('room')}>Classroom mapping</Button>
-          </div>
-          {cameraMode==='live'?<DeviceCamera key={`live-${session.id}`} sessionId={session.id} active={session.status === 'In Progress'}/>:seatMap&&<RoomCamera key={`room-${session.id}`} sessionId={session.id} active={session.status === 'In Progress'} seatMap={seatMap}/>}
-
+          <ClassroomCamera sessionId={session.id} active={session.status === 'In Progress'} onSample={setRoomSample}/>
         </div>
 
         {/* Right: Live alerts feed */}
         <aside className="live-monitor-alerts">
+          <section aria-label="Live room observations" className="mb-4 rounded-lg border border-(--color-border-default) bg-(--color-bg-surface)">
+            <h2 className="p-4 border-b border-(--color-border-default) text-heading">Room observations</h2>
+            <div className="p-4 text-body-sm space-y-2">
+              <p className="text-(--color-text-secondary)">Detections are anonymous and appear here as frames are checked.</p>
+              {roomSample ? <>
+                <p>{roomSample.people.length} people detected in the latest frame</p>
+                {roomSample.objects.length ? <ul className="space-y-1">
+                  {roomSample.objects.map(o=><li key={o.track_id} className="capitalize">
+                    {o.tentative?'Possible ':''}{o.label}{o.confidence==null?'':' · '+Math.round(o.confidence*100)+'%'}
+                  </li>)}
+                </ul> : <p>No objects detected in the latest frame.</p>}
+              </> : <p>Waiting for an analyzed camera frame.</p>}
+            </div>
+          </section>
+
           <div role="region" aria-label="Live exam alerts" className="bg-(--color-bg-surface) rounded-[6px] border border-(--color-border-default)">
             <div className="px-4 py-3 border-b border-(--color-border-default) flex items-center justify-between">
               <h2 className="text-heading text-(--color-text-primary)">Live alerts</h2>
@@ -148,7 +144,7 @@ function MonitorSession({id}:{id?:string}) {
             <div ref={alertListRef} role="log" aria-label="Live alert entries" aria-live="polite" aria-relevant="additions" className="live-monitor-alert-list divide-y divide-(--color-border-default)">
               {detections.length === 0 ? (
                 <div className="px-4 py-8 text-center text-body-sm text-(--color-text-muted)">
-                  No review alerts yet. Start the live camera to begin verification.
+                  No saved review alerts for this exam.
                 </div>
               ) : (
                 detections.map(d => (
@@ -173,7 +169,6 @@ function MonitorSession({id}:{id?:string}) {
             </div>
           </div>
         </aside>
-        {seatMap&&<div className="live-monitor-seats"><SessionSeatPlan map={seatMap} detections={detections} perspective={view==='3d'} onReview={event=>navigate(`/teacher/alerts?alert=${event.id}`)}/></div>}
       </div>
     </div>
   );

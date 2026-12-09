@@ -13,7 +13,6 @@ import { UserManagement } from '@/pages/admin/UserManagement';
 import { ClassroomManagement } from '@/pages/admin/ClassroomManagement';
 import { ThresholdConfiguration } from '@/pages/admin/ThresholdConfiguration';
 import { AuditLogViewer } from '@/pages/admin/AuditLogViewer';
-import { SeatPolygonEditor } from '@/pages/admin/SeatPolygonEditor';
 import { HodDashboard } from '@/pages/hod/Dashboard';
 import { CaseManagement } from '@/pages/hod/CaseManagement';
 import { CaseDetail } from '@/pages/hod/CaseDetail';
@@ -90,7 +89,7 @@ window.fetch = async (input,options) => {
 };
 
 createRoot(document.getElementById('root')!).render(<ThemeProvider><AuthProvider><MemoryRouter initialEntries={[params.get('view') ?? defaults[role]]}><Routes><Route path="/login" element={<LoginPage />} /><Route element={<AppShell />}>
-  <Route path="/admin/dashboard" element={<AdminDashboard />} /><Route path="/admin/users" element={<UserManagement />} /><Route path="/admin/classrooms" element={<ClassroomManagement />} /><Route path="/admin/classrooms/:id/seats" element={<SeatPolygonEditor />} /><Route path="/admin/thresholds" element={<ThresholdConfiguration />} /><Route path="/admin/audit-log" element={<AuditLogViewer />} />
+  <Route path="/admin/dashboard" element={<AdminDashboard />} /><Route path="/admin/users" element={<UserManagement />} /><Route path="/admin/classrooms" element={<ClassroomManagement />} /><Route path="/admin/thresholds" element={<ThresholdConfiguration />} /><Route path="/admin/audit-log" element={<AuditLogViewer />} />
   <Route path="/hod/dashboard" element={<HodDashboard />} /><Route path="/hod/cases" element={<CaseManagement />} /><Route path="/hod/cases/:id" element={<CaseDetail />} /><Route path="/hod/appeals" element={<AppealReview />} />
   <Route path="/teacher/session-setup" element={<SessionSetup />} /><Route path="/teacher/live-monitor" element={<TeacherSessionList />} /><Route path="/teacher/live-monitor/:id" element={<LiveMonitor />} /><Route path="/teacher/alerts" element={<AlertInbox />} /><Route path="/teacher/session-report" element={<TeacherSessionList reports />} /><Route path="/teacher/session-report/:id" element={<SessionReport />} />
   <Route path="/student/cases" element={<MyCases />} /><Route path="/student/cases/:id" element={<StudentCaseDetail />} /><Route path="/student/cases/:id/appeal" element={<AppealForm />} />

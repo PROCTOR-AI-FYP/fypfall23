@@ -8,29 +8,38 @@ import { runObjectCheck } from '@/lib/vision/object-check';
 import { CheckedObjectFrame, type CheckedObjectSample } from './CheckedObjectFrame';
 
 type Region={seat_number:number;box:number[]};
-type Pose={seat_number:number;state:string;calibrated:boolean;calibrating:boolean;calibration_progress:number;
-  sustained:boolean;violating:boolean;review_enabled:boolean;yaw:number|null;pitch:number|null;roll:number|null;face_box:number[]|null};
-type HeadResult={seats:Pose[];alerts:unknown[];detections?:ApiDetection[];alert_error:string|null;image_size:number[]};
+type RoomMode='legacy'|'preview'|'live';
+type SeatTracking={seat_number:number;state:'no_head'|'unverified_person'|'ambiguous'|'confirming'|'occupied'|'head_only';
+  track_id:number|null;head_box:number[]|null;detail_age_seconds:number|null;detail_supported:boolean};
 type ObjectResult={objects:(CameraObject&{seat_number:number})[];ai_seconds:number;alert:unknown|null;
-  alerts:unknown[];detections?:ApiDetection[];alert_error:string|null;warning:string|null;checked_seat:number|null;mapped_seats:number;review_observations:number;review_status:string};
+  alerts:unknown[];detections?:ApiDetection[];alert_error:string|null;warning:string|null;checked_seat:number|null;mapped_seats:number;review_observations:number;review_status:string;
+  tracking?:SeatTracking[]|null};
 type Capture={stream:MediaStream;run:string|null;abort:AbortController;timers:Set<number>;stopped:boolean;layoutKey:string;dimensions:number[];
   worker:Worker|null;ready:boolean;headPending:boolean;trackers:Map<number,ObjectOverlayTracker>};
-const poseLabel:Record<string,string>={calibration_required:'Set neutral posture',calibrating:'Calibrating',
-  face_forward_to_calibrate:'Face forward to calibrate',no_face:'Face not visible',multiple_faces:'Two faces in this seat region',
-  face_too_small:'Face too small for reliable angles',unreliable_face:'Face tracking uncertain',
-  neutral:'Within head-pose limits',turning:'Checking head movement',sustained:'Sustained head-pose warning'};
+const coverageLabel:Record<string,string>={
+  calibration_required:'Face visible',no_face:'Face not visible',multiple_faces:'Multiple faces in this seat region',
+  face_too_small:'Face too small',unreliable_face:'Face visibility uncertain',
+};
+const trackingLabel:Record<SeatTracking['state'],string>={
+  occupied:'Student visible',confirming:'Confirming occupant',no_head:'Head not visible',
+  unverified_person:'Body visibility uncertain',ambiguous:'Multiple or overlapping occupants',
+  head_only:'Head still visible · body briefly unconfirmed',
+};
 
 export function RoomCamera({sessionId,active,seatMap}:{sessionId:string;active:boolean;seatMap:SessionSeatMap}) {
   const video=useRef<HTMLVideoElement>(null),capture=useRef<Capture|null>(null),mounted=useRef(true),opening=useRef(false);
   const [phase,setPhase]=useState<'stopped'|'opening'|'mapping'|'running'>('stopped');
   const [regions,setRegions]=useState<Region[]>([]),[selected,setSelected]=useState(''),[inspect,setInspect]=useState('');
   const [drag,setDrag]=useState<number[]|null>(null),dragStart=useRef<number[]|null>(null);
-  const [error,setError]=useState(''),[objectMessage,setObjectMessage]=useState(''),[headError,setHeadError]=useState('');
-  const [previewError,setPreviewError]=useState(''),[workerReady,setWorkerReady]=useState(false),[verifiedPoses,setVerifiedPoses]=useState<Pose[]>([]);
-  const [poses,setPoses]=useState<Pose[]>([]),[objects,setObjects]=useState<(CameraObject&{seat_number:number})[]>([]);
-  const [saved,setSaved]=useState(0),[ratio,setRatio]=useState(16/9),[imageSize,setImageSize]=useState([1600,900]);
+  const [error,setError]=useState(''),[objectMessage,setObjectMessage]=useState('');
+  const [previewError,setPreviewError]=useState(''),[workerReady,setWorkerReady]=useState(false);
+  const [poses,setPoses]=useState<RoomHeadState[]>([]),[objects,setObjects]=useState<(CameraObject&{seat_number:number})[]>([]);
+  const [roomModels,setRoomModels]=useState<{mode:RoomMode;model_version:string|null}|null>(null);
+  const [tracking,setTracking]=useState<SeatTracking[]>([]);
+  const [receivedAt,setReceivedAt]=useState(0),[clock,setClock]=useState(0);
+  const [saved,setSaved]=useState(0),[ratio,setRatio]=useState(16/9);
   const [devices,setDevices]=useState<MediaDeviceInfo[]>([]),[device,setDevice]=useState('');
-  const [starting,setStarting]=useState(false),[calibrating,setCalibrating]=useState(false);
+  const [starting,setStarting]=useState(false);
   const [checkedSample,setCheckedSample]=useState<CheckedObjectSample|null>(null);
   const assignments=seatMap.assignments.filter(s=>s.active);
   const roster=assignments.map(s=>`${s.seat_number}:${s.student_id}`).join('|');
@@ -41,7 +50,7 @@ export function RoomCamera({sessionId,active,seatMap}:{sessionId:string;active:b
       state.stream.getTracks().forEach(t=>t.stop());
       if(state.run)void request('POST',`/api/device-camera/${state.run}/stop`,{keepalive:true}).catch(()=>{});}
     if(video.current)video.current.srcObject=null;
-    if(mounted.current){setPhase('stopped');setPoses([]);setVerifiedPoses([]);setObjects([]);setCheckedSample(null);setHeadError('');setPreviewError('');setWorkerReady(false);setCalibrating(false);if(message)setError(message);}
+    if(mounted.current){setPhase('stopped');setPoses([]);setObjects([]);setCheckedSample(null);setTracking([]);setRoomModels(null);setReceivedAt(0);setPreviewError('');setWorkerReady(false);if(message)setError(message);}
   },[]);
   useEffect(()=>{
     mounted.current=true;
@@ -53,6 +62,11 @@ export function RoomCamera({sessionId,active,seatMap}:{sessionId:string;active:b
   useEffect(()=>{if(!active)stop();},[active,stop]);
   // A new CSV invalidates camera attribution; ordinary live revisions do not.
   useEffect(()=>{stop();setRegions([]);setSelected('');setInspect('');},[roster,sessionId,stop]);
+  useEffect(()=>{
+    if(phase!=='running')return;
+    const timer=window.setInterval(()=>setClock(Date.now()),1000);
+    return()=>window.clearInterval(timer);
+  },[phase]);
 
   const open=async()=>{
     if(opening.current||capture.current)return;
@@ -93,37 +107,53 @@ export function RoomCamera({sessionId,active,seatMap}:{sessionId:string;active:b
     let reference:ImageData|null=null;
     if(withReference){const image=document.createElement('canvas');image.width=320;image.height=Math.round(320*canvas.height/canvas.width);
       const context=image.getContext('2d',{willReadFrequently:true})!;context.drawImage(canvas,0,0,image.width,image.height);reference=context.getImageData(0,0,image.width,image.height);}
-    const jpeg=await new Promise<Blob>((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(Error('Camera sample failed.')),'image/jpeg',.85));
+    const encode=(quality:number)=>new Promise<Blob>((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(Error('Camera sample failed.')),'image/jpeg',quality));
+    const first=await encode(.85);
+    const jpeg=first.size>1024*1024?await encode(.65):first;
+    if(jpeg.size>1024*1024)throw Error('The camera frame is too large to check.');
     return {jpeg,reference};
   };
   const begin=async()=>{
     const state=capture.current;if(!state||starting||state.run)return;
     setStarting(true);setError('');
     try{
-      const result=await request<{run_id:string}>('POST',`/api/sessions/${sessionId}/device-camera/room/start`,{body:{regions},signal:state.abort.signal});
+      const result=await request<{run_id:string;mode?:RoomMode;model_version?:string|null}>('POST',`/api/sessions/${sessionId}/device-camera/room/start`,{body:{regions},signal:state.abort.signal});
       state.run=result.run_id;
       if(state.stopped){void request('POST',`/api/device-camera/${state.run}/stop`).catch(()=>{});return;}
+      const mode=result.mode??'legacy';
+      setRoomModels({mode,model_version:result.model_version??null});
       try{sessionStorage.setItem(state.layoutKey,JSON.stringify({roster,dimensions:state.dimensions,regions}));}catch{/* Mapping still works when browser storage is unavailable. */}
       setPhase('running');setObjectMessage('Scanning mapped student regions…');
       const schedule=(fn:()=>void,delay:number)=>{if(!state.stopped){const timer=window.setTimeout(()=>{state.timers.delete(timer);fn();},delay);state.timers.add(timer);}};
-      state.worker=new Worker('/vision/head.worker.js');
-      state.worker.onmessage=event=>{
-        if(capture.current!==state)return;
-        if(event.data.type==='ready'){state.ready=true;setWorkerReady(true);}
-        if(event.data.type==='room-pose'){
-          state.headPending=false;const size:number[]=event.data.image_size;
-          setImageSize(size);setPreviewError('');
-          setPoses(event.data.seats.map((p:RoomHeadState)=>({...p,review_enabled:false,face_box:p.box?.map((v,i)=>v*size[i%2])||null})));
-        }
-        if(event.data.type==='error'){state.headPending=false;setPreviewError('Device head tracking: '+event.data.message);}
-      };
-      state.worker.onerror=()=>{state.headPending=false;setPreviewError('Device head tracking could not load; server verification continues.');};
-      state.worker.postMessage({type:'init',mode:'room',regions,origin:window.location.origin});
+      try {
+        state.worker=new Worker('/vision/head.worker.js');
+        state.worker.onmessage=event=>{
+          if(capture.current!==state)return;
+          if(event.data.type==='ready'){state.ready=true;setWorkerReady(true);}
+          if(event.data.type==='room-pose'){
+            state.headPending=false;setPreviewError('');
+            setPoses(event.data.seats);
+          }
+          if(event.data.type==='error'){state.headPending=false;setPoses([]);setPreviewError('Face coverage check: '+event.data.message);}
+        };
+        state.worker.onerror=()=>{
+          state.ready=false;state.headPending=false;setWorkerReady(false);setPoses([]);
+          setPreviewError('Face coverage check could not load. Object monitoring is still active.');
+        };
+        state.worker.postMessage({type:'init',mode:'room',regions,origin:window.location.origin});
+      } catch {
+        state.worker?.terminate();state.worker=null;
+        setPreviewError('Face coverage check could not load. Object monitoring is still active.');
+      }
       const preview=document.createElement('canvas'),context=preview.getContext('2d',{willReadFrequently:true})!;
       const draw=async()=>{
         if(state.stopped)return;
         const source=video.current;
         if(source?.videoWidth){
+          if(source.videoWidth!==state.dimensions[0]||source.videoHeight!==state.dimensions[1]){
+            stop('Camera dimensions changed. Check and remap the room before restarting.');
+            return;
+          }
           preview.width=320;preview.height=Math.round(320*source.videoHeight/source.videoWidth);context.drawImage(source,0,0,preview.width,preview.height);
           const current=context.getImageData(0,0,preview.width,preview.height),tracked=[];
           for(const region of regions){const tracker=state.trackers.get(region.seat_number);if(tracker)tracked.push(...tracker.update(current,performance.now(),region.box).map(o=>({...o,seat_number:region.seat_number})));}
@@ -139,59 +169,46 @@ export function RoomCamera({sessionId,active,seatMap}:{sessionId:string;active:b
         schedule(()=>void draw(),120);
       };
       void draw();
-      const failed=(reason:unknown,head:boolean)=>{
+      const failed=(reason:unknown)=>{
         if(state.stopped)return;
         const failure=reason as {status?:number;message:string};
         if([401,403,404,409,410].includes(failure.status??0)){stop(failure.message);return;}
         const message=failure.status===429?'Verifier busy; retrying…':failure.message;
-        if(head){setHeadError(message);setVerifiedPoses([]);}else setObjectMessage(message);
+        setObjectMessage(message);
       };
-      let headIndex=0,objectIndex=0;
-      const heads=async()=>{
-        if(state.stopped)return;
-        try{
-          const result=await request<HeadResult>('POST',`/api/device-camera/${state.run}/room/head/frame`,{
-            query:{frame_index:headIndex++},rawBody:(await sample()).jpeg,signal:AbortSignal.any([state.abort.signal,AbortSignal.timeout(20000)])});
-          if(state.stopped)return;
-          setVerifiedPoses(result.seats);setHeadError(result.alert_error||'');
-          if(!state.ready){setPoses(result.seats);setImageSize(result.image_size);}
-          publishCommittedDetections(result.detections||[]);
-          if(result.alerts.length)setSaved(n=>n+result.alerts.length);
-        }catch(reason){failed(reason,true);}
-        schedule(()=>void heads(),200);
-      };
+      let objectIndex=0;
       const checkObjects=async()=>{
         if(state.stopped)return;
         try{
           const capturedAt=Date.now();
           const captured=await sample(true);
           const result=await runObjectCheck<ObjectResult>(request,state.run!,objectIndex++,captured.jpeg,{signal:state.abort.signal,mode:'room',
-            onProgress:progress=>{if(!state.stopped)setObjectMessage(`Checking classroom frame for phones and books · ${(progress.elapsedMs/1000).toFixed(0)}s`);}});
+            onProgress:progress=>{if(!state.stopped)setObjectMessage(`Checking classroom frame · ${(progress.elapsedMs/1000).toFixed(0)}s`);}});
           if(state.stopped)return;
-          setCheckedSample(result.objects.length?{image:captured.jpeg,objects:result.objects,capturedAt,checkedAt:Date.now()}:null);
+          const checkedAt=Date.now();
+          setTracking(result.tracking??[]);setReceivedAt(checkedAt);setClock(checkedAt);
+          setCheckedSample(result.objects.length?{image:captured.jpeg,objects:result.objects,capturedAt,checkedAt}:null);
           const observed=regions.filter(r=>result.checked_seat===null||r.seat_number===result.checked_seat);
-          for(const region of observed){let tracker=state.trackers.get(region.seat_number);if(!tracker){tracker=new ObjectOverlayTracker();state.trackers.set(region.seat_number,tracker);}
-            tracker.set(result.objects.filter(o=>o.seat_number===region.seat_number),captured.reference!,performance.now(),Math.min(20000,Math.max(7000,(result.ai_seconds*1.5+2)*1000)));}
+          for(const region of observed){
+            const found=result.objects.filter(o=>o.seat_number===region.seat_number);
+            if(!found.length){state.trackers.delete(region.seat_number);continue;}
+            const tracker=state.trackers.get(region.seat_number)??new ObjectOverlayTracker();
+            state.trackers.set(region.seat_number,tracker);
+            tracker.set(found,captured.reference!,performance.now(),Math.min(20000,Math.max(7000,(result.ai_seconds*1.5+2)*1000)));
+          }
           publishCommittedDetections(result.detections||[]);
           const savedCount=result.alerts?.length??(result.alert?1:0);if(savedCount)setSaved(n=>n+savedCount);
           const decision:Record<string,string>={saved:'Review alert saved',cooldown:'Verified; repeat alert cooldown active',
             below_review_cutoff:'Below the administrator’s composite review cutoff',below_signal_threshold:'Below the administrator’s signal threshold',
-            confirming:`${result.review_observations}/3 recognitions; hold the object visible`,no_verified_object:'No verified phone or book'};
+            confirming:`${result.review_observations}/3 verified observations`,no_verified_object:'No verified phone or book',
+            preview:'Preview only. Cases and alerts are disabled.'};
           setObjectMessage(result.alert_error||result.warning||`${result.checked_seat===null?'Whole classroom checked':`Detail check: seat ${result.checked_seat}`} · ${result.ai_seconds.toFixed(1)}s · ${result.mapped_seats} mapped seats · ${decision[result.review_status]||''}`);
-        }catch(reason){failed(reason,false);}
+        }catch(reason){failed(reason);}
         schedule(()=>void checkObjects(),500);
       };
-      void heads();void checkObjects();
+      void checkObjects();
     }catch(reason){if(!state.stopped)setError((reason as Error).message);}
     finally{if(mounted.current)setStarting(false);}
-  };
-  const calibrate=async()=>{
-    const state=capture.current;if(!state?.run)return;
-    setCalibrating(true);setHeadError('');
-    state.worker?.postMessage({type:'calibrate'});
-    try{await request('POST',`/api/device-camera/${state.run}/head/calibrate`,{signal:state.abort.signal});}
-    catch(reason){if(!state.stopped)setHeadError((reason as Error).message);}
-    finally{if(!state.stopped)setCalibrating(false);}
   };
   const point=(event:React.PointerEvent<SVGSVGElement>)=>{
     const bounds=event.currentTarget.getBoundingClientRect();
@@ -226,8 +243,8 @@ export function RoomCamera({sessionId,active,seatMap}:{sessionId:string;active:b
         onPointerDown={e=>{if(phase!=='mapping'||!selected)return;dragStart.current=point(e);e.currentTarget.setPointerCapture(e.pointerId);setDrag([...dragStart.current,...dragStart.current]);}}
         onPointerMove={e=>{if(dragStart.current)setDrag([...dragStart.current,...point(e)]);}} onPointerUp={finish} onPointerCancel={()=>{dragStart.current=null;setDrag(null);}}>
         {regions.map(r=>regionRect(r))}{drag&&regionRect({seat_number:0,box:[Math.min(drag[0],drag[2]),Math.min(drag[1],drag[3]),Math.max(drag[0],drag[2]),Math.max(drag[1],drag[3])]},true)}
-        {objects.map(o=><g key={`${o.seat_number}-${o.track_id}`}><rect x={o.box[0]} y={o.box[1]} width={o.box[2]-o.box[0]} height={o.box[3]-o.box[1]} fill="none" stroke="#fbbf24" strokeWidth=".003"/><text x={o.box[0]} y={Math.max(.025,o.box[1]-.008)} fontSize=".022" fill="#fbbf24" stroke="black" strokeWidth=".001">{o.label} · Seat {o.seat_number} · {Math.round(o.confidence*100)}%</text></g>)}
-        {poses.filter(p=>p.face_box).map(p=>{const [x,y,x2,y2]=p.face_box!.map((v,i)=>v/imageSize[i%2]);return <rect key={p.seat_number} x={x} y={y} width={x2-x} height={y2-y} fill="none" stroke={p.sustained?'#f87171':p.violating?'#fbbf24':'#86efac'} strokeWidth=".003"/>;})}
+        {objects.map(o=><g key={`${o.seat_number}-${o.track_id}`}><rect x={o.box[0]} y={o.box[1]} width={o.box[2]-o.box[0]} height={o.box[3]-o.box[1]} fill="none" stroke="#fbbf24" strokeWidth=".003" strokeDasharray={o.tentative?'.012 .006':undefined}/><text x={o.box[0]} y={Math.max(.025,o.box[1]-.008)} fontSize=".022" fill="#fbbf24" stroke="black" strokeWidth=".001">{o.tentative?'Possible ':''}{o.label} · Seat {o.seat_number} · {Math.round(o.confidence*100)}%</text></g>)}
+        {poses.filter(p=>p.box&&p.state==='calibration_required').map(p=>{const [x,y,x2,y2]=p.box!;return <rect key={p.seat_number} x={x} y={y} width={x2-x} height={y2-y} fill="none" stroke="#86efac" strokeWidth=".003"/>;})}
       </svg>
       {phase==='stopped'&&<p className="absolute inset-0 grid place-items-center p-6 text-white/70 text-center">{active?'Position one fixed camera to view the classroom, then open it here.':'Camera monitoring is available during an active exam.'}</p>}
     </div>
@@ -239,24 +256,27 @@ export function RoomCamera({sessionId,active,seatMap}:{sessionId:string;active:b
           <span className="text-label">{regions.length}/{assignments.length} mapped</span>
           <Button disabled={starting||regions.length!==assignments.length} onClick={()=>void begin()}>{starting?'Starting…':'Begin room monitoring'}</Button></div></>}
       {phase==='running'&&<><div className="flex flex-wrap items-center gap-2"><Select aria-label="Highlight seat (all seats stay monitored)" value={inspect} onChange={e=>setInspect(e.target.value)}><option value="">All students</option>{assignments.map(s=><option key={s.seat_number} value={s.seat_number}>Highlight seat {s.seat_number} · {s.student_name}</option>)}</Select>
-        <Button variant="secondary" disabled={calibrating} onClick={()=>void calibrate()}>{calibrating?'Setting neutral…':'Set neutral for all seats'}</Button></div>
+        </div>
         <p className="text-body-sm" role="status">{objectMessage}</p>
+        {roomModels?.mode==='preview'&&<p className="text-body-sm text-(--color-warning)">Model preview. This run creates no cases or evidence.</p>}
+        {roomModels?.model_version&&<p className="text-label text-(--color-text-muted)">Trained models {roomModels.model_version} · {tracking.filter(s=>s.state==='occupied').length}/{assignments.length} seats confirmed in the last check</p>}
         <CheckedObjectFrame sample={checkedSample}/>
-        <p className="text-body-sm">{poses.filter(p=>p.calibrated).length}/{assignments.length} head poses calibrated. {verifiedPoses.filter(p=>p.calibrated).length}/{assignments.length} server-verified. {workerReady?'Live device head tracking active.':'Loading device head tracking…'} Ask students to face forward and hold still while setting neutral.</p></>}
-      <section aria-label="Head pose for all students" className="space-y-2"><h3 className="text-heading">Head pose · all students</h3>
-        <p className="text-label text-(--color-text-muted)">Live angles run on this device for every mapped seat. The server independently verifies sustained warnings before saving an alert.</p>
-        <div className="max-h-64 overflow-auto grid gap-2 sm:grid-cols-2">{assignments.map(student=>{const p=poses.find(p=>p.seat_number===student.seat_number),verified=verifiedPoses.find(p=>p.seat_number===student.seat_number);
+        <p className="text-body-sm">{workerReady?`${poses.filter(p=>p.state==='calibration_required').length}/${assignments.length} mapped seats with a clear face in the latest check.`:previewError?'Face coverage unavailable.':'Loading face coverage…'}</p></>}
+      <section aria-label="Face visibility by seat" className="space-y-2"><h3 className="text-heading">Face visibility by seat</h3>
+        <p className="text-label text-(--color-text-muted)">Face visibility helps verify the camera placement. Classroom alerts use verified objects.</p>
+        <div className="max-h-64 overflow-auto grid gap-2 sm:grid-cols-2">{assignments.map(student=>{const p=poses.find(p=>p.seat_number===student.seat_number);
+          const observed=tracking.find(s=>s.seat_number===student.seat_number);
+          const age=observed?.detail_age_seconds;
           return <div key={student.seat_number} role="group" aria-label={`Head pose seat ${student.seat_number}`} className="rounded border border-(--color-border-default) p-3 text-body-sm">
             <p className="font-medium">Seat {student.seat_number} · {student.student_name}</p><p className="text-label text-(--color-text-muted)">{student.registration_no}</p>
-            <p className={p?.sustained?'text-(--color-error)':p?.violating?'text-(--color-warning)':''}>{p?poseLabel[p.state]||p.state:phase==='running'?'Loading head tracking…':'Start camera and map this seat.'}{p?.calibrating?` ${Math.round(p.calibration_progress*100)}%`:''}</p>
-            {p?.yaw!==null&&p?.yaw!==undefined&&<p className="tabular-nums">Yaw {p.yaw.toFixed(1)}° · Pitch {p.pitch?.toFixed(1)}° · Roll {p.roll?.toFixed(1)}°</p>}
-            {verified?.sustained&&<p>{verified.review_enabled?'Sustained warning verified; repeat alerts use a 30-second cooldown.':'Verified warning below the administrator’s review policy.'}</p>}
+            <p>{p?coverageLabel[p.state]||'Face visibility uncertain':phase==='running'?previewError?'Face coverage unavailable.':'Waiting for a face coverage check…':'Start camera and map this seat.'}</p>
+            {observed&&<><p>{trackingLabel[observed.state]}</p><p className="text-label text-(--color-text-muted)">{!observed.detail_supported?'Seat crop is too small for a detail check':age==null?'Waiting for detail check':`Detail checked ${Math.round(age+Math.max(0,clock-receivedAt)/1000)}s ago`}</p></>}
           </div>;})}</div></section>
       {!!saved&&<p role="status" className="text-body-sm text-(--color-success)">{saved} live {saved===1?'alert':'alerts'} saved to this exam’s review workflow.</p>}
       {!assignments.length&&<p className="text-body-sm text-(--color-warning)">Upload a fully resolved student seating CSV before monitoring.</p>}
       {assignments.length>64&&<p className="text-body-sm text-(--color-warning)">This hosted camera supports up to 64 mapped seats per room.</p>}
-      <p className="text-label text-(--color-text-muted)">Keep the camera fixed after mapping. All seats share this camera; inspecting a seat only highlights its region. Head pose is checked independently for each visible face. Object checks scan the whole classroom, with seat detail checks for smaller objects, and need three recognitions spanning at least three seconds. Small or obscured faces, and objects on seat boundaries, cannot create attributed alerts. Check scan timing and camera detail before an exam; alerts require human review.</p>
-      {(error||headError||previewError)&&<p role="alert" className="text-body-sm text-(--color-error)">{error||headError||previewError}</p>}
+      <p className="text-label text-(--color-text-muted)">Keep the camera fixed after mapping. Inspecting a seat highlights its region. Object checks scan the classroom and use seat crops for smaller objects. Check camera detail and scan timing before an exam.</p>
+      {(error||previewError)&&<p role="alert" className="text-body-sm text-(--color-error)">{error||previewError}</p>}
     </div>
   </section>;
 }

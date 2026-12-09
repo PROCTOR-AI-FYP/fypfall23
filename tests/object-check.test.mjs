@@ -48,6 +48,15 @@ test('room requests keep the mode, frame index, and original JPEG', async () => 
   assert.equal(calls[0][2].rawBody, jpeg);
 });
 
+test('whole-classroom requests preserve their mode even when the route is missing', async () => {
+  const calls = [], original = {status: 404};
+  const request = async (method, path, opts) => {calls.push({method, path, opts}); throw original;};
+  await assert.rejects(runObjectCheck(request, 'run', 7, jpeg,
+    {...options(), mode: 'classroom', runtime: clock().runtime}), error => error === original);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].opts.query, {frame_index: 7, mode: 'classroom'});
+});
+
 test('network failures retry the same job without submitting another capture', async () => {
   const time = clock(), calls = [], progress = [];
   let polls = 0;

@@ -1,6 +1,5 @@
 import { useLiveRevision } from '@/lib/live-context';
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { Plus, Wifi, WifiOff, Wrench } from 'lucide-react';
 import { DataTable, type Column } from '@/components/ui/DataTable';
 import { Button } from '@/components/ui/Button';
@@ -8,11 +7,9 @@ import { Modal } from '@/components/ui/Modal';
 import { FormField, Input, Select } from '@/components/ui/FormElements';
 import * as api from '@/lib/api';
 import type { Classroom } from '@/lib/types';
-import { SetupToolkit } from '@/components/setup/SetupToolkit';
 
 export function ClassroomManagement() {
   const liveRevision = useLiveRevision();
-  const navigate = useNavigate();
   const [classrooms, setClassrooms] = useState<Classroom[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -65,14 +62,6 @@ export function ClassroomManagement() {
     { key: 'cameraStatus', header: 'Camera', render: (c) => (
       <span className="inline-flex items-center gap-1.5 text-body-sm">{cameraIcon(c.cameraStatus)} {c.cameraStatus}</span>
     )},
-    { key: 'seatMap', header: 'Seat map', render: (c) => (
-      c.seatMap?.length ? (
-        <button onClick={(e) => { e.stopPropagation(); navigate(`/admin/classrooms/${c.id}/seats`); }}
-          className="text-label text-(--color-accent-primary) hover:underline cursor-pointer">
-          {c.seatMap.length} seats mapped
-        </button>
-      ) : <button onClick={(e)=>{e.stopPropagation();navigate(`/admin/classrooms/${c.id}/seats`);}} className="text-label text-(--color-accent-primary) hover:underline cursor-pointer">Configure seat map</button>
-    )},
     { key: 'actions', header: '', width: '80px', render: (c) => (
       <button onClick={(e) => { e.stopPropagation(); openEdit(c); }} className="px-2 py-1 text-label text-(--color-accent-primary) hover:bg-(--color-accent-primary-subtle) rounded-[4px] cursor-pointer">Edit</button>
     )},
@@ -84,7 +73,6 @@ export function ClassroomManagement() {
         <h1 className="text-display-lg text-(--color-text-primary)">Classroom Management</h1>
         <Button onClick={openCreate}><Plus size={16} /> Add classroom</Button>
       </div>
-      <div className="mb-5"><SetupToolkit/></div>
       <DataTable columns={columns} data={classrooms} loading={loading} error={error} onRetry={load} emptyMessage="No classrooms configured" searchable rowKey={c => c.id} />
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title={editing ? 'Edit classroom' : 'Add classroom'}
         footer={<><Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button><Button onClick={handleSave} loading={saving}>{editing ? 'Save' : 'Create'}</Button></>}>

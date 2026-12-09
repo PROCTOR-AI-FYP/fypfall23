@@ -120,7 +120,8 @@ async def test_room_phone_and_book_scores_are_separate_and_privately_saved(clien
         child.histories[(signal,1)]=[(time.monotonic()-4,.96),(time.monotonic()-2,.96)]
         return frame,child,[event],[],.01,None
     monkeypatch.setattr(device,'_infer',infer)
-    # An active head warning from another seat cannot accompany seat 14's phone.
+    # Even a fresh observation in the same seat cannot increase an object score.
+    run.room.seats[14].head_score=.85;run.room.seats[14].head_verified_at=time.monotonic()
     run.room.seats[25].head_score=.85;run.room.seats[25].head_verified_at=time.monotonic()
     for i,seat in enumerate([14,25]):
         result=await client.post(f'/api/device-camera/{run.run_id}/room/frame?frame_index={i}',headers={**headers,'Content-Type':'image/jpeg'},content=jpeg())
@@ -128,7 +129,7 @@ async def test_room_phone_and_book_scores_are_separate_and_privately_saved(clien
         assert result.json()['alert']['seat_number']==seat
     rows=await admin_conn.fetch('SELECT seat_number,behaviour_types,snapshot_path FROM detection_events WHERE session_id=$1::uuid ORDER BY seat_number',active_session)
     assert list(rows[0]['behaviour_types'])==['PHONE_DETECTED']
-    assert 'PHONE_DETECTED' not in rows[1]['behaviour_types']
+    assert list(rows[1]['behaviour_types'])==['UNAUTHORISED_OBJECT']
     import cv2
     for row in rows:
         image=cv2.imdecode(np.frombuffer(saved[row['snapshot_path']],np.uint8),cv2.IMREAD_COLOR)
@@ -152,7 +153,7 @@ async def test_csv_read_matches_reupload_not_capacity_placeholders(client,admin_
     assert (await client.get(url,headers=headers)).json()==next_map
 
 
-async def test_room_head_endpoint_creates_only_the_violating_students_case(client,admin_conn,active_session,device,monkeypatch):
+async def test_room_head_endpoint_reports_movement_without_creating_a_case(client,admin_conn,active_session,device,monkeypatch):
     from app.services import storage
     saved={}
     class Storage:
@@ -180,14 +181,12 @@ async def test_room_head_endpoint_creates_only_the_violating_students_case(clien
     assert all(s['calibrated'] for s in result['seats'])
     observations[1]=FaceObservation(rotation(-42),(420,70,560,250))
     results=[await sample(i) for i in range(10,23)]
-    alerts=[a for r in results for a in r['alerts']]
-    assert len(alerts)==1 and alerts[0]['seat_number']==25
-    updates=[d for r in results for d in r['detections']]
-    assert len(updates)==1 and updates[0]['case_id']==alerts[0]['id']
-    assert updates[0]['seat_number']==25 and updates[0]['behaviour_types']==['HEAD_POSE_VIOLATION']
-    row=await admin_conn.fetchrow('SELECT * FROM detection_events WHERE session_id=$1::uuid',active_session)
-    assert list(row['behaviour_types'])==['HEAD_POSE_VIOLATION'] and row['snapshot_path'] in saved
+    assert all(not r['alerts'] and not r['detections'] for r in results)
+    assert all(not s['review_enabled'] for r in results for s in r['seats'])
+    assert await admin_conn.fetchval('SELECT count(*) FROM detection_events WHERE session_id=$1::uuid',active_session)==0
+    assert not saved
     assert results[-1]['seats'][0]['sustained'] is False
+    assert results[-1]['seats'][1]['sustained'] is True
     repeated=await client.post(f'/api/device-camera/{run.run_id}/room/head/frame?frame_index=22',headers={**headers,'Content-Type':'image/jpeg'},content=jpeg())
     assert repeated.status_code==409
 
@@ -242,10 +241,48 @@ def test_visible_wide_object_does_not_starve_other_seats_detail_checks():
     assert events[0].label=='book' and objects[0]['seat_number']==25
 
 
-@pytest.mark.parametrize('socket_available',[True,False])
-async def test_one_room_sample_can_save_two_separate_student_cases(client,admin_conn,active_session,device,monkeypatch,socket_available):
+async def test_trained_room_preview_never_creates_cases(client,admin_conn,active_session,device,monkeypatch):
+    from app.config import settings
+    from app.routers import device_camera as router
+    from app.services.device_camera import decode_frame
+
+    monkeypatch.setattr(settings,'room_vision_mode','preview')
+    async def bundle(mode):
+        assert mode=='preview'
+        return SimpleNamespace(version='fixture-version')
+    monkeypatch.setattr(device,'prepare_classroom',bundle)
+
+    def infer(run,data):
+        run.room.scanner.status = [{'seat_number':14,'state':'occupied','track_id':1}]
+        return decode_frame(data),None,{14:[SimpleNamespace(type='PHONE_DETECTED',confidence=.99,track_id='room:1')]},[],.01,None
+    monkeypatch.setattr(device,'_infer',infer)
+    async def must_not_save(*args,**kwargs):
+        pytest.fail('Preview reached case persistence')
+    monkeypatch.setattr(router,'save_alert',must_not_save)
+    headers=auth(await login(client,TEACHER_EMAIL))
+    started=await client.post(f'/api/sessions/{active_session}/device-camera/room/start',
+                              headers=headers,json={'regions':[REGIONS[0]]})
+    assert started.status_code==201,started.text
+    assert started.json()['mode']=='preview' and started.json()['model_version']=='fixture-version'
+    url=f"/api/device-camera/{started.json()['run_id']}/room/frame?frame_index=0"
+    response=await client.post(url,headers={**headers,'Content-Type':'image/jpeg'},content=jpeg())
+    assert response.status_code==200,response.text
+    result=response.json()
+    assert result['review_status']=='preview'
+    assert result['alerts']==result['detections']==[]
+    assert result['tracking'][0]['state']=='occupied'
+    assert not await admin_conn.fetchval('SELECT count(*) FROM detection_events')
+
+
+@pytest.mark.parametrize(('mode','socket_available'),[('legacy',True),('legacy',False),('live',True),('live',False)])
+async def test_one_room_sample_can_save_two_separate_student_cases(client,admin_conn,active_session,device,monkeypatch,mode,socket_available):
+    from app.config import settings
     from app.services import storage
     from app.services.device_camera import decode_frame,time
+    monkeypatch.setattr(settings,'room_vision_mode',mode)
+    async def bundle(_mode):
+        return SimpleNamespace(version='fixture') if mode=='live' else None
+    monkeypatch.setattr(device,'prepare_classroom',bundle)
     class Storage:
         async def upload(self,*args):pass
         async def delete(self,*args):pass

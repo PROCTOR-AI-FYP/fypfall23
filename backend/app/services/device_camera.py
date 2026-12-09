@@ -68,6 +68,7 @@ class DeviceRun:
     head_epoch: int = 0
     observed_at: float | None = None
     room: object | None = None
+    classroom: object | None = None
 
     def observe(self, events, now: float, config: DetectionConfig) -> dict[str, float] | None:
         """Three consecutive recognitions; allow actual hosted inference latency."""
@@ -110,6 +111,9 @@ class DeviceCameraService:
     def __init__(self):
         self.runs: dict[str, DeviceRun] = {}
         self.model = None
+        self.classroom_models = {}
+        self.classroom_baseline = None
+        self.classroom_load_lock = asyncio.Lock()
         self.inference_lock = asyncio.Lock()
         self.head_slots = asyncio.Semaphore(2)
 
@@ -217,9 +221,14 @@ class DeviceCameraService:
     def _infer(self, run, data):
         from app.vision.phone import PhoneDetector
         frame = decode_frame(data)
+        if run.classroom is not None:
+            return run.classroom.scan(frame)
+        room = run.room
+        if room is not None and room.scanner is not None:
+            return (frame, *room.objects(frame, None))
         self._load_model()
-        if run.room is not None:
-            return (frame, *run.room.objects(frame,self.model))
+        if room is not None:
+            return (frame, *room.objects(frame,self.model))
         if run.detector is None:
             run.detector = PhoneDetector(model=self.model, use_tiling=False, full_imgsz=640,
                                          min_hits=1, track_ttl=90)
@@ -235,6 +244,51 @@ class DeviceCameraService:
                                 track_id=track.id, confirmed=track.id in confirmed,
                                 box=[v / (width if i % 2 == 0 else height) for i, v in enumerate(detection.box)]))
         return frame, events, objects, run.detector.last_inference_seconds
+
+    async def prepare_classroom(self, mode):
+        if mode == 'legacy':
+            return None
+        from app.vision.classroom_onnx import ClassroomModels
+        preview_person = settings.room_vision_preview_person_onnx if mode == 'preview' else None
+        checksum = settings.room_vision_preview_person_sha256 if mode == 'preview' else None
+        key = (settings.room_vision_bundle_path, mode, preview_person, checksum)
+        async with self.classroom_load_lock:
+            try:
+                if key not in self.classroom_models:
+                    self.classroom_models[key] = await asyncio.to_thread(
+                        ClassroomModels, key[0], live=mode == 'live',
+                        preview_person=preview_person, preview_person_sha256=checksum
+                    )
+                return self.classroom_models[key]
+            except Exception as exc:
+                logger.exception('Could not load the trained classroom model bundle')
+                raise HTTPException(503, 'The trained classroom models could not be loaded. Ask the administrator to check the model bundle and room vision settings.') from exc
+
+    async def prepare_overview(self):
+        from pathlib import Path
+        from app.services.classroom_overview import ClassroomOverview
+
+        bundle = Path(settings.room_vision_bundle_path) / 'manifest.json'
+        models = await self.prepare_classroom('preview') if bundle.is_file() else None
+        from app.vision.classroom_baseline import ClassroomBaseline
+
+        async with self.classroom_load_lock:
+            if self.classroom_baseline is None:
+                path = Path(settings.device_camera_head_model_path)
+                detector_path = Path(settings.classroom_baseline_model_path)
+                if not path.exists() and not settings.is_production:
+                    path = Path(__file__).resolve().parents[3] / 'public/vision/face_landmarker.task'
+                if not detector_path.exists() and not settings.is_production:
+                    detector_path = (Path(__file__).resolve().parents[3] /
+                                     'ai-engine/.runtime/local-web/efficientdet_lite0.tflite')
+                try:
+                    self.classroom_baseline = await asyncio.to_thread(
+                        ClassroomBaseline, detector_path, path
+                    )
+                except Exception as exc:
+                    logger.exception('Could not load the classroom fallback model')
+                    raise HTTPException(503, 'Classroom models could not be loaded.') from exc
+        return ClassroomOverview(models, self.classroom_baseline)
 
     def _load_model(self):
         from app.vision.grounding import GroundingModel

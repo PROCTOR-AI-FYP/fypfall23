@@ -27,7 +27,7 @@ export interface ObjectCheckRuntime {
 
 export interface ObjectCheckOptions {
   signal: AbortSignal;
-  mode?: 'room';
+  mode?: 'room' | 'classroom';
   onProgress?: (progress: ObjectCheckProgress) => void;
   runtime?: Partial<ObjectCheckRuntime>;
 }
@@ -139,10 +139,10 @@ export async function runObjectCheck<T>(
   let accepted: JobReply<T>;
   try {
     accepted = await fetchWithin<JobReply<T>>('POST', `${base}/object-jobs`, {
-      query: {frame_index: frameIndex, ...(mode === 'room' ? {mode} : {})}, rawBody: jpeg,
+      query: {frame_index: frameIndex, ...(mode ? {mode} : {})}, rawBody: jpeg,
     });
   } catch (error) {
-    if (statusOf(error) !== 404 || signal.aborted) throw error;
+    if (statusOf(error) !== 404 || signal.aborted || mode === 'classroom') throw error;
     // Only the absent enqueue route indicates an older backend. A missing job is fatal.
     progress('legacy');
     return fetchWithin<T>('POST', `${base}${mode === 'room' ? '/room/frame' : '/frame'}`, {
