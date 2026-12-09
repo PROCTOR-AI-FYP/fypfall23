@@ -259,6 +259,8 @@ async def frame(run_id: UUID, request: Request,
                 user: CurrentUser = Depends(authenticated)):
     enabled()
     run = device_camera.get(str(run_id), user.user_id)
+    if run.classroom is not None:
+        raise HTTPException(409, 'Use whole-classroom monitoring for this camera.')
     if run.room is not None:
         raise HTTPException(409,'Use room monitoring for this camera.')
     if run.session_id:

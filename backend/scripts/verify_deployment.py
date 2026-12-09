@@ -6,6 +6,9 @@ Secrets are read from the environment, never from arguments (shell history):
 
     python scripts/verify_deployment.py --base-url https://api.example.up.railway.app \\
         --allowed-origin https://proctorai.vercel.app
+    # test the deployed frontend proxy without credentials or creating a case:
+    python scripts/verify_deployment.py --base-url https://proctorai.vercel.app \\
+        --allowed-origin https://proctorai.vercel.app --public-only
     # add the end-to-end detection check (creates one real case in the given session):
     python scripts/verify_deployment.py ... --e2e --session-id <in-progress session uuid> --room "Hall A"
 
@@ -78,6 +81,28 @@ async def cors(base_url: str, allowed_origin: str) -> str:
     assert "access-control-allow-origin" not in foreign.headers, "foreign origin was allowed"
     assert allowed.headers.get("access-control-allow-origin") == allowed_origin, "configured origin not allowed"
     return f"foreign -> {foreign.status_code} without ACAO; {allowed_origin} -> ACAO echoed"
+
+
+async def public_platform(base_url: str, allowed_origin: str) -> str:
+    headers = {"Origin": allowed_origin}
+    async with httpx.AsyncClient(base_url=base_url, timeout=15, headers=headers) as http:
+        health, auth, camera, realtime = await asyncio.gather(
+            http.get('/healthz'),
+            http.get('/api/auth/me'),
+            http.post('/api/sessions/00000000-0000-0000-0000-000000000007/device-camera/classroom/start',
+                      headers={'X-ProctorAI-CSRF': '1'}),
+            http.get('/socket.io', params={'EIO': '4', 'transport': 'polling'}),
+        )
+        assert health.status_code == 200 and health.json() == {'status': 'ok'}, 'API health failed'
+        assert auth.status_code == 401 and camera.status_code == 401, 'Anonymous access was not rejected'
+        assert realtime.status_code == 200 and realtime.text.startswith('0{'), 'Socket.IO polling failed'
+        sid = json.loads(realtime.text[1:])['sid']
+        query = {'EIO': '4', 'transport': 'polling', 'sid': sid}
+        response = await http.post('/socket.io', params=query, content='40', headers={'Content-Type': 'text/plain'})
+        assert response.status_code == 200, 'Socket.IO could not process a connect request'
+        rejected = await http.get('/socket.io', params=query)
+        assert rejected.status_code == 200 and rejected.text.startswith('44'), 'Socket.IO did not reject anonymous access'
+    return 'API healthy, anonymous REST and Socket.IO access refused'
 
 
 async def redis_tls() -> str:
@@ -163,17 +188,24 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--allowed-origin", required=True)
+    parser.add_argument("--public-only", action="store_true")
     parser.add_argument("--e2e", action="store_true")
     parser.add_argument("--session-id")
     parser.add_argument("--room")
     args = parser.parse_args()
     base_url = args.base_url.rstrip("/")
 
-    await check("healthz is public and minimal", lambda: healthz(base_url))
+    if args.public_only and args.e2e:
+        parser.error("--public-only cannot be combined with --e2e")
+    if args.public_only:
+        await check("Public application and authorization", lambda: public_platform(base_url, args.allowed_origin))
+    else:
+        await check("healthz is public and minimal", lambda: healthz(base_url))
     await check("CORS rejects foreign origins", lambda: cors(base_url, args.allowed_origin))
-    await check("Redis connection is TLS", redis_tls)
-    await check("MQTT connection is TLS on 8883", mqtt_tls)
-    await check("MQTT plaintext 1883 is rejected", mqtt_plaintext_rejected)
+    if not args.public_only:
+        await check("Redis connection is TLS", redis_tls)
+        await check("MQTT connection is TLS on 8883", mqtt_tls)
+        await check("MQTT plaintext 1883 is rejected", mqtt_plaintext_rejected)
     if args.e2e:
         if not (args.session_id and args.room):
             parser.error("--e2e needs --session-id and --room (and E2E_SESSION_COOKIE in the environment)")

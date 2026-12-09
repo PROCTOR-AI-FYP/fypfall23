@@ -58,6 +58,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         await verify_redis_transport()
         await mqtt_service.start()
+        if settings.room_vision_warmup or settings.room_vision_bundle_manifest_sha256:
+            from app.services.device_camera import device_camera
+            from app.services.vision_bundle import install_classroom_bundle, warm_classroom
+
+            await install_classroom_bundle(settings)
+            if settings.room_vision_warmup:
+                await warm_classroom(device_camera)
         if storage_configured():
             background_tasks.append(asyncio.create_task(run_retention_loop(get_storage()), name="evidence-retention"))
         else:

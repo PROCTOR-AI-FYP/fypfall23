@@ -10,12 +10,23 @@ detector has no calculator class. It presents its phone-like matches as
 
 Extract the existing `ProctorAI_Models.zip` to a versioned directory that the
 backend can read. Keep `manifest.json`, the three `proctor_*.onnx` files, and
-their JSON receipts together. On Railway, use a backend storage volume for
-these exports. Keep the model bundle outside the public Git repository and the
-Vercel frontend.
+their JSON receipts together. Keep the bundle outside Git and the Vercel frontend.
 
 ```dotenv
 ROOM_VISION_BUNDLE_PATH=/opt/proctorai/classroom-models
+```
+
+Railway can fetch the fixed release from the project's private Supabase
+`classroom-models` bucket. Its folder name is the SHA-256 of `manifest.json`.
+Upload the manifest and six ONNX and JSON files under that folder and configure
+the following variables on the backend. The service streams the downloads and
+verifies every checksum before accepting traffic. Warmup runs a synthetic frame
+through the actual model pipeline before Railway promotes the deployment.
+
+```dotenv
+ROOM_VISION_BUNDLE_PATH=/tmp/proctorai-classroom-models
+ROOM_VISION_BUNDLE_MANIFEST_SHA256=<SHA-256 of manifest.json>
+ROOM_VISION_WARMUP=true
 ```
 
 For local development, use the extracted folder's absolute Windows path and

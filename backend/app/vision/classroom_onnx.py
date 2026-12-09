@@ -164,6 +164,10 @@ def cpu_session(path):
     options = ort.SessionOptions()
     options.intra_op_num_threads = 2
     options.inter_op_num_threads = 1
+    # Three different static graphs run serially in one backend. Releasing
+    # temporary buffers between calls keeps their arenas from accumulating.
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
     return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
 
 
