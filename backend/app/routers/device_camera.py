@@ -126,15 +126,20 @@ CLASSROOM_SIGNALS = {'phone': 'PHONE_DETECTED', 'book': 'UNAUTHORISED_OBJECT'}
 async def classroom_alerts(run, request, frame, result):
     """Attribute whole-classroom detections to mapped seats and save review alerts."""
     from app.vision.phone import DetectionEvent
+    async with acquire_connection() as conn:
+        current = await resolve_session_user(conn, request.cookies.get(settings.session_cookie_name))
+        students = await room_students(conn, run.session_id, current)
+        config = await get_detection_config(conn)
+    if run.classroom_seats is None and len(students) == 1:
+        # One assigned student: the whole frame is unambiguously their seat.
+        from app.services.room_camera import CameraRegion
+        seat, student = next(iter(students.items()))
+        run.classroom_seats = RoomState.create(run, [CameraRegion(seat_number=seat, box=[0, 0, 1, 1])], {seat: student})
     seats = run.classroom_seats
     idle = {'alerts': [], 'detections': [], 'alert_error': None, 'reviews': [],
             'mapped_seats': 0 if seats is None else len(seats.seats)}
     if seats is None:
         return idle
-    async with acquire_connection() as conn:
-        current = await resolve_session_user(conn, request.cookies.get(settings.session_cookie_name))
-        students = await room_students(conn, run.session_id, current)
-        config = await get_detection_config(conn)
     if any(students.get(seat) != student for seat, student in seats.students.items()):
         # Keep the stream; a stale map must not attribute evidence to the wrong student.
         run.classroom_seats = None
